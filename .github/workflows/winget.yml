@@ -25,6 +25,10 @@ on:
         description: Release tag to submit, e.g. v0.0.2
         required: true
 
+# Read-only: the submission itself uses WINGET_TOKEN, not the workflow's token.
+permissions:
+  contents: read
+
 jobs:
   winget:
     runs-on: windows-latest
