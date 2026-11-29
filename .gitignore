@@ -1,0 +1,7 @@
+/target
+/npcap-sdk
+/tools
+stream-*.txt
+stream-*.bin
+*.old
+/redist/

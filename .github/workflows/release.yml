@@ -1,0 +1,118 @@
+# Builds the app for Windows, Linux and macOS and attaches it to a GitHub release.
+# Runs when a version tag is pushed (git tag v0.0.2 && git push origin v0.0.2),
+# or when called by the release-please workflow after a release PR is merged.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag, e.g. v0.0.2
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to (re)build, e.g. v0.0.1
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Packet-capture SDK (for linking)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://npcap.com/dist/npcap-sdk-1.15.zip -OutFile npcap-sdk.zip -UseBasicParsing
+          Expand-Archive npcap-sdk.zip -DestinationPath npcap-sdk
+          "NPCAP_SDK=$PWD\npcap-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build
+        run: cargo build --release
+      - name: Name the executable
+        shell: pwsh
+        run: Copy-Item target/release/packetarium.exe "packetarium-${{ env.TAG }}-windows-x64.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: packetarium-${{ env.TAG }}-windows-x64.exe
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y libpcap-dev libgtk-3-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        run: |
+          name=packetarium-${{ env.TAG }}-linux-x86_64
+          mkdir "$name"
+          cp target/release/packetarium README.md LICENSE "$name"/
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: packetarium-${{ env.TAG }}-linux-x86_64.tar.gz
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        run: |
+          name=packetarium-${{ env.TAG }}-macos-arm64
+          mkdir "$name"
+          cp target/release/packetarium README.md LICENSE "$name"/
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: packetarium-${{ env.TAG }}-macos-arm64.tar.gz
+
+  # One job publishes everything, so the builds don't race to create the release.
+  publish:
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.TAG }}
+          generate_release_notes: true
+          files: |
+            packetarium-${{ env.TAG }}-windows-x64.exe
+            packetarium-${{ env.TAG }}-linux-x86_64.tar.gz
+            packetarium-${{ env.TAG }}-macos-arm64.tar.gz
+
+  # Real releases only: tags with a "-" (v0.0.0-test, v1.0.0-rc.1) are skipped.
+  winget:
+    needs: publish
+    if: ${{ !contains(inputs.tag || github.ref_name, '-') }}
+    uses: ./.github/workflows/winget.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
+    secrets: inherit

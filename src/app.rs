@@ -1,0 +1,4498 @@
+//! The egui application: capture controls, filters (with a builder that drops
+//! down under each filter box), packet list, conversations, message splitter,
+//! overview statistics and decoded previews.
+
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, pos2, text::LayoutJob, vec2, Align2, Color32, CornerRadius, FontId, Galley, Rect, RichText, Sense, TextFormat};
+use egui_extras::{Column, TableBuilder};
+
+use crate::assoc;
+use crate::capture::{self, CaptureEvent, CaptureHandle, DeviceInfo};
+use crate::clock;
+use crate::decode::{self, frames, human_bytes, json::Json, tlsdec, Section};
+use crate::driver;
+use crate::elevation;
+use crate::export;
+use crate::filter::{self, Filter, NameMap};
+use crate::hexview::{self, Span, StreamRow};
+use crate::icon;
+use crate::icons::{Icon, IconButton};
+use crate::inflate::{inflate, raw_inflater};
+use crate::jsonview::{json_tree, text_lines, BIG_TEXT};
+use crate::overview::{self, Stats};
+use crate::packet::ParsedPacket;
+use crate::packet::{Layer, TCP_NOTES};
+use crate::procs::ProcessMap;
+use crate::saved::{self, FilterKind, SavedFilter};
+use crate::search::{self, PacketHit, Pattern};
+use crate::settings::{self, Settings};
+use crate::stream::{Chunk, Stream, StreamTable};
+use crate::theme::{self, chip, rgba, with_alpha};
+use crate::titlebar;
+
+/// Max bytes rendered in the conversation view (Copy and Save give everything).
+const CONVERSATION_DISPLAY_LIMIT: usize = 512 * 1024;
+/// Max bytes shown in a message's Text tab.
+const MESSAGE_TEXT_LIMIT: usize = 256 * 1024;
+/// Events taken from the capture channel per frame (keeps the UI responsive).
+const EVENTS_PER_FRAME: usize = 20_000;
+/// The display filter applies this long after you stop typing.
+const LIVE_FILTER_DELAY: Duration = Duration::from_millis(250);
+const DISPLAY_FILTER_ID: &str = "display_filter_input";
+const CAPTURE_FILTER_ID: &str = "capture_filter_input";
+const FIND_ID: &str = "find_input";
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum Tab {
+    Packets,
+    Streams,
+    Overview,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum PacketTab {
+    Decoded,
+    Layers,
+    Hex,
+    Text,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum StreamTab {
+    Messages,
+    Conversation,
+    Decoded,
+    Hex,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum MsgTab {
+    Json,
+    Text,
+    Hex,
+    Strings,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum SourceKind {
+    Device,
+    File,
+}
+
+/// Whether the capture driver is ready; until it is, the app shows the setup screen.
+enum DriverSetup {
+    Ready,
+    Missing,
+    Working { rx: Receiver<driver::Progress>, step: String },
+    Failed(String),
+}
+
+/// Columns of the packet list (Info is always last and fills the rest).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Col {
+    No,
+    Time,
+    Source,
+    Destination,
+    Protocol,
+    Length,
+    Process,
+    Info,
+}
+
+impl Col {
+    const ALL: [Col; 8] = [Col::No, Col::Time, Col::Source, Col::Destination, Col::Protocol, Col::Length, Col::Process, Col::Info];
+
+    fn title(self) -> &'static str {
+        match self {
+            Col::No => "No.",
+            Col::Time => "Time",
+            Col::Source => "Source",
+            Col::Destination => "Destination",
+            Col::Protocol => "Protocol",
+            Col::Length => "Length",
+            Col::Process => "Program",
+            Col::Info => "Info",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Col::No => "no",
+            Col::Time => "time",
+            Col::Source => "source",
+            Col::Destination => "destination",
+            Col::Protocol => "protocol",
+            Col::Length => "length",
+            Col::Process => "process",
+            Col::Info => "info",
+        }
+    }
+
+    fn from_key(k: &str) -> Option<Col> {
+        Col::ALL.into_iter().find(|c| c.key() == k)
+    }
+
+    fn column(self, time: TimeFmt) -> Column {
+        match self {
+            Col::No => Column::initial(64.0).at_least(40.0),
+            Col::Time => Column::initial(match time {
+                TimeFmt::Date => 200.0,
+                TimeFmt::Clock => 120.0,
+                TimeFmt::Epoch => 140.0,
+                _ => 90.0,
+            })
+            .at_least(60.0),
+            Col::Source | Col::Destination => Column::initial(210.0).at_least(80.0).clip(true),
+            Col::Protocol => Column::initial(68.0).at_least(40.0),
+            Col::Length => Column::initial(60.0).at_least(40.0),
+            Col::Process => Column::initial(120.0).at_least(50.0).clip(true),
+            Col::Info => Column::remainder().clip(true),
+        }
+    }
+}
+
+/// How the Time column shows timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimeFmt {
+    Relative,
+    Delta,
+    Clock,
+    Date,
+    Epoch,
+}
+
+impl TimeFmt {
+    const ALL: [TimeFmt; 5] = [TimeFmt::Relative, TimeFmt::Delta, TimeFmt::Clock, TimeFmt::Date, TimeFmt::Epoch];
+
+    fn key(self) -> &'static str {
+        match self {
+            TimeFmt::Relative => "relative",
+            TimeFmt::Delta => "delta",
+            TimeFmt::Clock => "clock",
+            TimeFmt::Date => "date",
+            TimeFmt::Epoch => "epoch",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            TimeFmt::Relative => "Seconds since the first packet",
+            TimeFmt::Delta => "Seconds since the previous shown packet",
+            TimeFmt::Clock => "Time of day (local)",
+            TimeFmt::Date => "Date and time (local)",
+            TimeFmt::Epoch => "Unix time",
+        }
+    }
+
+    fn header(self) -> &'static str {
+        match self {
+            TimeFmt::Relative => "Time",
+            TimeFmt::Delta => "Δ Time",
+            TimeFmt::Clock => "Clock",
+            TimeFmt::Date => "Date & time",
+            TimeFmt::Epoch => "Unix time",
+        }
+    }
+}
+
+/// A row colour for packets matching a display filter.
+struct ColorRule {
+    color: Color32,
+    filter: String,
+    compiled: Option<Filter>,
+    error: Option<String>,
+}
+
+impl ColorRule {
+    fn new(color: Color32, filter: &str) -> Self {
+        let mut r = ColorRule { color, filter: filter.to_string(), compiled: None, error: None };
+        r.recompile();
+        r
+    }
+
+    fn recompile(&mut self) {
+        match Filter::parse(&self.filter) {
+            Ok(f) => {
+                self.compiled = f;
+                self.error = None;
+            }
+            Err(e) => {
+                self.compiled = None;
+                self.error = Some(e);
+            }
+        }
+    }
+}
+
+fn default_color_rules() -> Vec<ColorRule> {
+    vec![
+        ColorRule::new(Color32::from_rgb(255, 99, 99), "tcp.problem"),
+        ColorRule::new(Color32::from_rgb(255, 190, 80), "arp || icmp || icmpv6"),
+        ColorRule::new(Color32::from_rgb(90, 200, 255), "dns || mdns || llmnr"),
+    ]
+}
+
+fn color_hex(c: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+fn parse_color(s: &str) -> Option<Color32> {
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some(Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportKind {
+    Pcap,
+    PacketsCsv,
+    PacketsJson,
+    StreamsCsv,
+}
+
+/// A loaded TLS key log, re-read when the file changes.
+struct KeyLogState {
+    path: String,
+    keys: tlsdec::KeyLog,
+    modified: Option<std::time::SystemTime>,
+    /// Bumped on every reload (invalidates decrypted streams).
+    generation: u64,
+    checked: Instant,
+}
+
+/// A stream's decryption result: (stream version, key log generation) it was made for.
+struct DecState {
+    key: (u64, u64),
+    at: Instant,
+    /// The decrypted copy and a description, or why it couldn't be decrypted.
+    result: Result<(Stream, String), String>,
+}
+
+/// The stream to show: its decrypted copy when there is one.
+fn view_stream<'a>(streams: &'a StreamTable, decrypted: &'a HashMap<usize, DecState>, sid: usize) -> &'a Stream {
+    decrypted.get(&sid).and_then(|d| d.result.as_ref().ok()).map(|(s, _)| s).unwrap_or(&streams.streams[sid])
+}
+
+/// The Find bar (Ctrl+F): matches across packets or streams.
+struct Find {
+    open: bool,
+    text: String,
+    mode: search::Mode,
+    case_sensitive: bool,
+    /// Matching packet indices (Packets tab) or stream ids (Streams tab).
+    results: Vec<usize>,
+    current: Option<usize>,
+    error: Option<String>,
+    /// What the results were computed for: (text, mode, case, tab, filter generation, packet count).
+    key: Option<(String, search::Mode, bool, Tab, u64, usize)>,
+    /// Highlight for the selected packet: (packet index, byte range).
+    hit: Option<(usize, std::ops::Range<usize>)>,
+    focus: bool,
+}
+
+impl Default for Find {
+    fn default() -> Self {
+        Find {
+            open: false,
+            text: String::new(),
+            mode: search::Mode::Text,
+            case_sensitive: false,
+            results: Vec::new(),
+            current: None,
+            error: None,
+            key: None,
+            hit: None,
+            focus: false,
+        }
+    }
+}
+
+/// What "Save" writes for a conversation.
+#[derive(Clone, Copy)]
+enum SaveKind {
+    Text,
+    Client,
+    Server,
+    Messages,
+    MessagesJson,
+}
+
+struct PacketCache {
+    idx: usize,
+    text: String,
+    decoded: Vec<Section>,
+    spans: Vec<Span>,
+}
+
+struct StreamCache {
+    sid: usize,
+    version: u64,
+    tab: StreamTab,
+    width: u32,
+    compact: bool,
+    galley: Option<Arc<Galley>>,
+    decoded: Vec<Section>,
+    built_at: Instant,
+}
+
+struct MsgCache {
+    sid: usize,
+    version: u64,
+    list: frames::MessageList,
+    built_at: Instant,
+}
+
+struct MsgDetail {
+    key: (usize, u64, usize),
+    docs: Vec<(usize, Json)>,
+    /// The binary encoding the documents were decoded from (Protobuf, …), if any.
+    format: Option<&'static str>,
+    /// Pretty-printed documents, made when the Text view is first shown.
+    pretty: Option<Vec<String>>,
+    text: String,
+    strings: Vec<(usize, String)>,
+    spans: Vec<Span>,
+}
+
+struct HexRows {
+    sid: usize,
+    version: u64,
+    rows: Vec<StreamRow>,
+    base: Vec<usize>,
+    dir_off: Vec<usize>,
+}
+
+struct StatsCache {
+    key: (u64, usize, usize),
+    built_at: Instant,
+    stats: Stats,
+}
+
+/// (field, description, operators, value hint, usable in the capture filter)
+const BUILDER_FIELDS: &[(&str, &str, &[&str], &str, bool)] = &[
+    ("host", "either address", &["==", "!=", "contains"], "10.0.0.5, 10.0.0.0/24 or example.com", true),
+    ("src", "source address", &["==", "!="], "192.168.1.10", true),
+    ("dst", "destination address", &["==", "!="], "8.8.8.8", true),
+    ("port", "either port", &["==", "!=", ">", "<"], "443 or 8000-8080", true),
+    ("sport", "source port", &["==", "!=", ">", "<"], "51000", true),
+    ("dport", "destination port", &["==", "!=", ">", "<"], "443", true),
+    ("proto", "protocol", &["==", "!="], "tcp, udp, dns …", true),
+    ("len", "packet length", &[">", "<", ">=", "<=", "=="], "1000", true),
+    ("payload", "payload bytes", &["contains", "~", "=="], "text, or hex like 0x1603", false),
+    ("info", "Info column text", &["contains", "~"], "login", false),
+    ("stream", "conversation number", &["==", "!="], "3", false),
+    ("process", "program (live capture)", &["==", "!=", "contains"], "chrome.exe", false),
+];
+
+const EXAMPLES: &[(&str, &str)] = &[
+    ("host 10.0.0.5", "traffic to or from one address"),
+    ("host == example.com", "a site, via names learned from DNS / TLS"),
+    ("tcp.port == 443", "HTTPS"),
+    ("http", "plain HTTP"),
+    ("dns", "DNS lookups"),
+    ("tls && host contains cdn", "encrypted traffic to hosts with \"cdn\" in their name"),
+    ("payload ~ \"password\"", "packets containing a word (any case)"),
+    ("!(arp || dns || mdns)", "hide background chatter"),
+    ("len > 1000", "big packets"),
+    ("tcp.problem", "retransmissions, resets, zero windows…"),
+    ("src == 192.168.0.0/16 && dst != 192.168.0.0/16", "LAN → internet"),
+];
+
+const CAPTURE_EXAMPLES: &[(&str, &str)] = &[
+    ("host 10.0.0.5", "only traffic to or from one address"),
+    ("tcp.port == 443", "HTTPS only"),
+    ("dns", "DNS lookups (port 53)"),
+    ("src == 192.168.1.0/24", "sent from one subnet"),
+    ("!(port == 22)", "everything except SSH"),
+    ("tcp && !(port == 443)", "TCP except HTTPS"),
+    ("!(arp || mdns || port == 1900)", "skip local-network chatter"),
+    ("len > 1000", "big packets only"),
+];
+
+const QUICK_PROTOS: &[&str] = &["http", "tls", "dns", "quic", "tcp", "udp", "icmp", "arp"];
+const CAPTURE_PROTOS: &[&str] = &["tcp", "udp", "dns", "icmp", "arp", "ipv6"];
+
+/// Keyboard shortcuts by topic: (keys, action). "+" joins keys of one combination.
+const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Capture & files",
+        &[("Ctrl+E", "Start or stop capturing"), ("Ctrl+O", "Import a capture file"), ("Ctrl+S", "Export the shown packets (.pcap)")],
+    ),
+    ("Views", &[("Ctrl+1", "Packets"), ("Ctrl+2", "Streams"), ("Ctrl+3", "Overview"), ("F1", "Open or close this help")]),
+    (
+        "Find & filter",
+        &[
+            ("Ctrl+F", "Find text, hex bytes or a regex"),
+            ("F3", "Next match"),
+            ("Shift+F3", "Previous match"),
+            ("Ctrl+L", "Jump to the display filter"),
+            ("Esc", "Close the filter builder or Find"),
+        ],
+    ),
+];
+
+/// Mouse actions: (gesture, what it does).
+const MOUSE_ACTIONS: &[(&str, &str)] = &[
+    ("Double-click a packet", "Open its conversation"),
+    ("Right-click a packet or stream", "Filter by its host, port, program or conversation"),
+    ("Drop a capture file on the window", "Open it"),
+    ("Hover a byte in a hex view", "Read it as 16/32/64-bit numbers and floats"),
+];
+
+/// Filter cheat sheet by topic: (example, meaning, can be applied as is).
+const FILTER_GROUPS: &[(&str, &[(&str, &str, bool)])] = &[
+    (
+        "Addresses & ports",
+        &[
+            ("host == 10.0.0.5", "either address (host 10.0.0.5 works too)", false),
+            ("host == example.com", "a name learned from DNS, TLS or HTTP", false),
+            ("src == 192.168.0.0/16", "source address or network (dst for destination)", true),
+            ("port == 443", "either port; sport / dport for one side", true),
+            ("port == 8000-8080", "a range of ports (also < and >)", true),
+            ("tcp.port == 80", "a port together with a protocol (udp.port too)", true),
+        ],
+    ),
+    (
+        "Protocols",
+        &[
+            ("tcp  udp  icmp  arp  ipv6", "transport and network protocols", false),
+            ("dns  http  tls  quic", "application protocols", false),
+            ("dhcp  ntp  ssdp  mdns  llmnr  nbns", "local-network protocols", false),
+        ],
+    ),
+    (
+        "Content",
+        &[
+            ("payload contains \"GET\"", "bytes in the payload; ~ ignores case", true),
+            ("payload contains 0x160301", "hex bytes in the payload", true),
+            ("info contains login", "text of the Info column", true),
+            ("len > 1000", "packet length", true),
+            ("stream == 12", "one conversation", false),
+        ],
+    ),
+    (
+        "Programs & TCP health",
+        &[
+            ("process == chrome.exe", "traffic of one program (live capture)", false),
+            ("tcp.problem", "any TCP problem below", true),
+            ("retransmission", "also out_of_order, duplicate_ack, zero_window, reset", true),
+        ],
+    ),
+    (
+        "Combining",
+        &[
+            ("a && b", "both (and also works)", false),
+            ("a || b", "either (or)", false),
+            ("!a", "not (not a)", false),
+            ("!(arp || dns || mdns)", "group with parentheses", true),
+        ],
+    ),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HelpTab {
+    Shortcuts,
+    Filters,
+    Tips,
+    Settings,
+}
+
+/// What to do at launch (from the command line).
+#[derive(Default)]
+pub struct Startup {
+    pub file: Option<String>,
+    pub device: Option<String>,
+    pub bpf: Option<String>,
+    pub promisc: Option<bool>,
+    /// Start capturing on `device` right away (used after relaunching as admin).
+    pub autostart: bool,
+}
+
+impl Startup {
+    /// `packetarium [file.pcap] [--capture DEV | --device DEV] [--bpf FILTER] [--no-promisc]`
+    pub fn from_args(args: impl Iterator<Item = String>) -> Self {
+        let mut s = Startup::default();
+        let mut it = args;
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--capture" => {
+                    s.device = it.next();
+                    s.autostart = true;
+                }
+                "--device" => s.device = it.next(),
+                "--bpf" => s.bpf = it.next(),
+                "--no-promisc" => s.promisc = Some(false),
+                elevation::NO_PROMPT_ARG => {}
+                _ => s.file = Some(a),
+            }
+        }
+        s
+    }
+}
+
+pub struct PacketariumApp {
+    // source selection
+    devices: Vec<DeviceInfo>,
+    selected_device: usize,
+    source: SourceKind,
+    file_path: String,
+    /// Capture filter as typed (display-filter syntax or raw BPF).
+    bpf: String,
+    promisc: bool,
+    capture: Option<CaptureHandle>,
+
+    // data
+    packets: Vec<ParsedPacket>,
+    total_bytes: u64,
+    streams: StreamTable,
+    names: NameMap,
+    first_ts: Option<f64>,
+
+    // filters
+    filter_text: String,
+    filter: Option<Filter>,
+    filter_error: Option<String>,
+    filter_dirty: Option<Instant>,
+    filtered: Vec<usize>,
+    /// Bumped whenever the set of shown packets is recomputed (stats cache key).
+    filter_gen: u64,
+    stream_visible: Vec<bool>,
+    visible_streams: Vec<usize>,
+    names_dirty: bool,
+    last_refilter: Instant,
+    resolve_tx: Sender<(String, Vec<IpAddr>)>,
+    resolve_rx: Receiver<(String, Vec<IpAddr>)>,
+    resolving: HashSet<String>,
+    pending_resolves: usize,
+    /// Filter box whose builder dropdown is open.
+    popup: Option<FilterKind>,
+    /// Screen rects of the display / capture filter boxes (dropdown anchors).
+    filter_rects: [Rect; 2],
+    builder_target: FilterKind,
+    builder_field: usize,
+    builder_op: usize,
+    builder_value: String,
+    save_name: String,
+    saved: Vec<SavedFilter>,
+    /// Capture filter text the running / last capture was started with, and its kernel form.
+    active_bpf_text: String,
+    active_bpf: String,
+    /// (typed text, kernel filter or error)
+    bpf_check: Option<(String, Result<String, String>)>,
+    bpf_pending: Option<String>,
+    bpf_tx: Sender<(String, Result<String, String>)>,
+    bpf_rx: Receiver<(String, Result<String, String>)>,
+
+    // view state
+    tab: Tab,
+    packet_tab: PacketTab,
+    stream_tab: StreamTab,
+    msg_tab: MsgTab,
+    selected_packet: Option<usize>,
+    selected_stream: Option<usize>,
+    selected_msg: Option<usize>,
+    autoscroll: bool,
+    compact_binary: bool,
+    json_as_text: bool,
+    msg_search: String,
+    msg_filtered: Vec<usize>,
+    msg_filter_key: Option<(String, usize, u64)>,
+    packet_cache: Option<PacketCache>,
+    stream_cache: Option<StreamCache>,
+    msg_cache: Option<MsgCache>,
+    msg_detail: Option<MsgDetail>,
+    hex_rows: Option<HexRows>,
+    stats: Option<StatsCache>,
+    show_help: bool,
+    help_tab: HelpTab,
+    logo: Option<egui::TextureHandle>,
+
+    status: String,
+    error: Option<String>,
+    /// Running with admin rights (always true off Windows).
+    elevated: bool,
+    /// Ask for admin rights when the app starts (Windows).
+    ask_admin: bool,
+    /// Close this window (an elevated copy has taken over).
+    close_requested: bool,
+    /// Frames left in which to bring the window to the front after start.
+    focus_frames: u8,
+    /// Last settings written to disk, and when the current ones started to differ.
+    saved_settings: Settings,
+    settings_changed: Option<Instant>,
+    driver: DriverSetup,
+    /// Connection → program lookup while capturing live.
+    procs: Option<ProcessMap>,
+    any_process: bool,
+    columns: Vec<Col>,
+    find: Find,
+    /// Scroll the packet / stream table to this row index once.
+    scroll_packet_row: Option<usize>,
+    scroll_stream_row: Option<usize>,
+    /// Traffic graph of the selected stream: (stream id, packet count, client series, server series).
+    stream_spark: Option<(usize, usize, Vec<u64>, Vec<u64>)>,
+    time_fmt: TimeFmt,
+    color_rules: Vec<ColorRule>,
+    show_color_rules: bool,
+    recent: Vec<String>,
+    /// Packets kept in memory (0 = unlimited); the oldest half goes when full.
+    max_packets: u64,
+    /// Where dropped packets are saved (None = discard).
+    autosave_dir: Option<String>,
+    keylog: Option<KeyLogState>,
+    decrypted: HashMap<usize, DecState>,
+}
+
+fn kind_index(kind: FilterKind) -> usize {
+    match kind {
+        FilterKind::Display => 0,
+        FilterKind::Capture => 1,
+    }
+}
+
+impl PacketariumApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
+        theme::install(&cc.egui_ctx);
+        if crate::dropfiles::needed() {
+            crate::dropfiles::install(&cc.egui_ctx, crate::APP_NAME);
+        }
+        let (resolve_tx, resolve_rx) = mpsc::channel();
+        let (bpf_tx, bpf_rx) = mpsc::channel();
+        let mut app = PacketariumApp {
+            devices: Vec::new(),
+            selected_device: 0,
+            source: SourceKind::Device,
+            file_path: String::new(),
+            bpf: String::new(),
+            promisc: true,
+            capture: None,
+            packets: Vec::new(),
+            total_bytes: 0,
+            streams: StreamTable::default(),
+            names: NameMap::new(),
+            first_ts: None,
+            filter_text: String::new(),
+            filter: None,
+            filter_error: None,
+            filter_dirty: None,
+            filtered: Vec::new(),
+            filter_gen: 0,
+            stream_visible: Vec::new(),
+            visible_streams: Vec::new(),
+            names_dirty: false,
+            last_refilter: Instant::now(),
+            resolve_tx,
+            resolve_rx,
+            resolving: HashSet::new(),
+            pending_resolves: 0,
+            popup: None,
+            filter_rects: [Rect::NOTHING; 2],
+            builder_target: FilterKind::Display,
+            builder_field: 0,
+            builder_op: 0,
+            builder_value: String::new(),
+            save_name: String::new(),
+            saved: saved::load(),
+            active_bpf_text: String::new(),
+            active_bpf: String::new(),
+            bpf_check: None,
+            bpf_pending: None,
+            bpf_tx,
+            bpf_rx,
+            tab: Tab::Packets,
+            packet_tab: PacketTab::Decoded,
+            stream_tab: StreamTab::Messages,
+            msg_tab: MsgTab::Json,
+            selected_packet: None,
+            selected_stream: None,
+            selected_msg: None,
+            autoscroll: true,
+            compact_binary: true,
+            json_as_text: false,
+            msg_search: String::new(),
+            msg_filtered: Vec::new(),
+            msg_filter_key: None,
+            packet_cache: None,
+            stream_cache: None,
+            msg_cache: None,
+            msg_detail: None,
+            hex_rows: None,
+            stats: None,
+            show_help: false,
+            help_tab: HelpTab::Shortcuts,
+            logo: Some(icon::logo_texture(&cc.egui_ctx)),
+            status: "Ready. Pick an interface and press Start, or import a capture file.".into(),
+            error: None,
+            elevated: elevation::is_elevated(),
+            ask_admin: true,
+            close_requested: false,
+            focus_frames: 3,
+            saved_settings: Settings::default(),
+            settings_changed: None,
+            driver: if driver::available() { DriverSetup::Ready } else { DriverSetup::Missing },
+            procs: None,
+            any_process: false,
+            columns: Col::ALL.to_vec(),
+            find: Find::default(),
+            scroll_packet_row: None,
+            scroll_stream_row: None,
+            stream_spark: None,
+            time_fmt: TimeFmt::Relative,
+            color_rules: default_color_rules(),
+            show_color_rules: false,
+            recent: Vec::new(),
+            max_packets: 0,
+            autosave_dir: None,
+            keylog: None,
+            decrypted: HashMap::new(),
+        };
+        let driver_ready = matches!(app.driver, DriverSetup::Ready);
+        if driver_ready {
+            app.refresh_devices();
+        }
+        // Remembered interface, promiscuous mode and capture filter; the command line wins.
+        let remembered = settings::load();
+        app.selected_device = remembered
+            .device
+            .as_ref()
+            .and_then(|name| app.devices.iter().position(|d| &d.name == name))
+            .unwrap_or_else(|| default_device(&app.devices));
+        if let Some(p) = remembered.promisc {
+            app.promisc = p;
+        }
+        if let Some(f) = &remembered.capture_filter {
+            app.bpf = f.clone();
+        }
+        app.ask_admin = remembered.admin_on_start.unwrap_or(true);
+        if let Some(cols) = &remembered.columns {
+            app.columns = cols.iter().filter_map(|k| Col::from_key(k)).collect();
+            if !app.columns.contains(&Col::Info) {
+                app.columns.push(Col::Info);
+            }
+        }
+        if let Some(t) = remembered.time_format.as_deref().and_then(|k| TimeFmt::ALL.into_iter().find(|t| t.key() == k)) {
+            app.time_fmt = t;
+        }
+        if let Some(rules) = &remembered.color_rules {
+            app.color_rules = rules.iter().filter_map(|(c, f)| Some(ColorRule::new(parse_color(c)?, f))).collect();
+        }
+        app.recent = remembered.recent.clone();
+        app.max_packets = remembered.max_packets.unwrap_or(0);
+        app.autosave_dir = remembered.autosave_dir.clone();
+        if let Some(k) = remembered.keylog.clone() {
+            app.load_keylog(k);
+        }
+        app.saved_settings = remembered;
+        if let Some(b) = startup.bpf {
+            app.bpf = b;
+        }
+        if let Some(p) = startup.promisc {
+            app.promisc = p;
+        }
+        if let Some(dev) = &startup.device {
+            if let Some(i) = app.devices.iter().position(|d| &d.name == dev) {
+                app.selected_device = i;
+            }
+        }
+        if let Some(path) = startup.file {
+            app.source = SourceKind::File;
+            app.file_path = path;
+            if driver_ready {
+                app.start_capture();
+            }
+        } else if startup.autostart && driver_ready {
+            app.start_capture();
+        }
+        app
+    }
+
+    // ───────────────────────────── driver setup ─────────────────────────────
+
+    fn poll_driver(&mut self, ctx: &egui::Context) {
+        let DriverSetup::Working { rx, step } = &mut self.driver else { return };
+        ctx.request_repaint_after(Duration::from_millis(200));
+        let mut done = None;
+        loop {
+            match rx.try_recv() {
+                Ok(driver::Progress::Step(s)) => *step = s,
+                Ok(driver::Progress::Done(r)) => {
+                    done = Some(r);
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    done = Some(Err("The setup stopped unexpectedly.".to_string()));
+                    break;
+                }
+            }
+        }
+        match done {
+            Some(Ok(())) => self.driver_ready(),
+            Some(Err(e)) => self.driver = DriverSetup::Failed(e),
+            None => {}
+        }
+    }
+
+    /// The driver just became available: load it and list the interfaces.
+    fn driver_ready(&mut self) {
+        driver::use_driver_dlls();
+        self.driver = DriverSetup::Ready;
+        self.error = None;
+        self.refresh_devices();
+        let remembered = self.saved_settings.device.as_ref().and_then(|n| self.devices.iter().position(|d| &d.name == n));
+        if let Some(i) = remembered {
+            self.selected_device = i;
+        }
+        self.status = "Capture driver ready. Pick an interface and press Start, or import a capture file.".into();
+    }
+
+    /// Full-window setup screen shown until the capture driver is installed.
+    fn driver_setup(&mut self, root: &mut egui::Ui) {
+        #[derive(Clone, Copy)]
+        enum Act {
+            Install,
+            Recheck,
+            Exit,
+        }
+        let mut act = None;
+        egui::CentralPanel::default().show(root, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.12).max(16.0));
+                egui::Frame::default()
+                    .fill(theme::CARD)
+                    .stroke(egui::Stroke::new(1.0_f32, rgba(150, 130, 255, 70)))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(egui::Margin::same(26))
+                    .show(ui, |ui| {
+                        ui.set_max_width(560.0);
+                        ui.vertical_centered(|ui| {
+                            if let Some(tex) = &self.logo {
+                                ui.add(egui::Image::new((tex.id(), vec2(72.0, 72.0))));
+                            }
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Set up packet capture").size(24.0).strong().color(theme::TEXT));
+                        });
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(
+                                "To see network traffic, Packetarium uses Npcap, the free packet-capture driver for Windows. \
+                                 It isn't installed on this PC yet.",
+                            )
+                            .color(theme::TEXT),
+                        );
+                        ui.add_space(8.0);
+                        for line in [
+                            "It's downloaded from npcap.com and kept in the redist folder next to Packetarium, so it's only downloaded once.",
+                            "Windows asks for administrator permission, then the installer opens. The default options are fine.",
+                            "Leave \"Restrict Npcap driver access to Administrators\" unticked to capture without admin rights.",
+                        ] {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("•").color(theme::ACCENT2));
+                                ui.label(RichText::new(line).small().color(theme::WEAK));
+                            });
+                        }
+                        ui.add_space(16.0);
+                        match &self.driver {
+                            DriverSetup::Working { step, .. } => {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new());
+                                    ui.label(RichText::new(step.as_str()).color(theme::TEXT));
+                                });
+                                ui.add_space(10.0);
+                                if ui.button("Exit").clicked() {
+                                    act = Some(Act::Exit);
+                                }
+                            }
+                            state => {
+                                if let DriverSetup::Failed(e) = state {
+                                    ui.label(RichText::new(e.as_str()).color(theme::BAD));
+                                    ui.add_space(8.0);
+                                }
+                                let again = matches!(state, DriverSetup::Failed(_));
+                                ui.horizontal(|ui| {
+                                    let label = if again { "Try again" } else { "Download and install" };
+                                    let b = IconButton::new(Icon::Import, RichText::new(label).strong().color(Color32::from_rgb(4, 20, 14))).fill(theme::GOOD);
+                                    if ui.add(b).clicked() {
+                                        act = Some(Act::Install);
+                                    }
+                                    if ui.button("Exit").clicked() {
+                                        act = Some(Act::Exit);
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Already installed it?").small().color(theme::WEAK));
+                                    if ui.link(RichText::new("Check again").small()).clicked() {
+                                        act = Some(Act::Recheck);
+                                    }
+                                    ui.label(RichText::new("·").small().color(theme::WEAK));
+                                    ui.hyperlink_to(RichText::new("Download page").small(), driver::DOWNLOAD_PAGE);
+                                });
+                            }
+                        }
+                    });
+            });
+        });
+        match act {
+            Some(Act::Install) => {
+                self.driver = DriverSetup::Working { rx: driver::start_install(), step: "Starting…".into() };
+            }
+            Some(Act::Recheck) => {
+                if driver::available() {
+                    self.driver_ready();
+                } else {
+                    self.driver = DriverSetup::Failed("Still not found. Install it with the button above, then try again.".into());
+                }
+            }
+            Some(Act::Exit) => self.close_requested = true,
+            None => {}
+        }
+    }
+
+    fn refresh_devices(&mut self) {
+        let previous = self.devices.get(self.selected_device).map(|d| d.name.clone());
+        match capture::list_devices() {
+            Ok(d) => {
+                self.devices = d;
+                // Keep the same interface selected; if it's gone, pick a sensible one.
+                self.selected_device = previous
+                    .and_then(|name| self.devices.iter().position(|x| x.name == name))
+                    .unwrap_or_else(|| default_device(&self.devices));
+                if self.devices.is_empty() {
+                    self.error = Some("No capture interfaces found. The capture driver may be missing, or admin rights are needed.".into());
+                }
+            }
+            Err(e) => self.error = Some(format!("Could not list interfaces: {e}")),
+        }
+    }
+
+    /// Remember the interface, promiscuous mode and capture filter. Interface and
+    /// mode are written right away; the filter once typing pauses for a second.
+    fn persist_settings(&mut self, ctx: &egui::Context, closing: bool) {
+        let current = Settings {
+            device: self.devices.get(self.selected_device).map(|d| d.name.clone()).or_else(|| self.saved_settings.device.clone()),
+            promisc: Some(self.promisc),
+            capture_filter: Some(self.bpf.trim().to_string()),
+            admin_on_start: Some(self.ask_admin),
+            columns: Some(self.columns.iter().map(|c| c.key().to_string()).collect()),
+            time_format: Some(self.time_fmt.key().to_string()),
+            color_rules: Some(self.color_rules.iter().map(|r| (color_hex(r.color), r.filter.clone())).collect()),
+            recent: self.recent.clone(),
+            max_packets: Some(self.max_packets),
+            autosave_dir: self.autosave_dir.clone(),
+            keylog: self.keylog.as_ref().map(|k| k.path.clone()),
+        };
+        if current == self.saved_settings {
+            self.settings_changed = None;
+            return;
+        }
+        // Written once things settle for a second (typing in filters), or when closing.
+        let since = *self.settings_changed.get_or_insert_with(Instant::now);
+        if closing || since.elapsed() >= Duration::from_secs(1) {
+            if let Err(e) = settings::store(&current) {
+                self.status = format!("Could not save settings: {e}");
+            }
+            self.saved_settings = current;
+            self.settings_changed = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(1100));
+        }
+    }
+
+    // ───────────────────────────── capture ─────────────────────────────
+
+    fn clear(&mut self) {
+        self.packets.clear();
+        self.total_bytes = 0;
+        self.streams.clear();
+        self.first_ts = None;
+        self.filtered.clear();
+        self.filter_gen += 1;
+        self.stream_visible.clear();
+        self.visible_streams.clear();
+        self.selected_packet = None;
+        self.selected_stream = None;
+        self.selected_msg = None;
+        self.packet_cache = None;
+        self.stream_cache = None;
+        self.msg_cache = None;
+        self.msg_detail = None;
+        self.hex_rows = None;
+        self.stats = None;
+        self.any_process = false;
+        self.find.results.clear();
+        self.find.current = None;
+        self.find.key = None;
+        self.find.hit = None;
+        self.stream_spark = None;
+        self.decrypted.clear();
+    }
+
+    fn start_capture(&mut self) {
+        // Translate the capture filter first, so a typo doesn't throw away the current capture.
+        let kernel_filter = match filter::capture_filter_to_bpf(&self.bpf) {
+            Ok(b) => b,
+            Err(e) => {
+                self.error = Some(format!("Capture filter: {e}"));
+                return;
+            }
+        };
+        self.stop_capture();
+        self.clear();
+        self.error = None;
+        self.popup = None;
+        let res = match self.source {
+            SourceKind::Device => match self.devices.get(self.selected_device) {
+                Some(d) => capture::start_live(&d.name, &kernel_filter, self.promisc),
+                None => Err("No interface selected".into()),
+            },
+            SourceKind::File => {
+                if self.file_path.trim().is_empty() {
+                    Err("Choose a .pcap or .pcapng file first (Browse…)".into())
+                } else {
+                    capture::start_file(self.file_path.trim().trim_matches('"'), &kernel_filter)
+                }
+            }
+        };
+        match res {
+            Ok(h) => {
+                self.status = match self.source {
+                    SourceKind::Device => {
+                        format!("Capturing on {}", self.devices.get(self.selected_device).map(|d| d.label()).unwrap_or_default())
+                    }
+                    SourceKind::File => format!("Reading {}", h.source),
+                };
+                self.active_bpf_text = self.bpf.trim().to_string();
+                self.active_bpf = kernel_filter;
+                self.autoscroll = true;
+                self.capture = Some(h);
+                if self.source == SourceKind::Device {
+                    self.procs = Some(ProcessMap::start());
+                } else {
+                    let path = self.file_path.trim().trim_matches('"').to_string();
+                    self.recent.retain(|p| *p != path);
+                    self.recent.insert(0, path);
+                    self.recent.truncate(10);
+                }
+            }
+            Err(e) => {
+                // Live capture usually fails for lack of rights: restart elevated and carry on there.
+                let fixable = !e.starts_with("Invalid capture filter") && !e.starts_with("No interface");
+                if self.source == SourceKind::Device && !self.elevated && fixable {
+                    match elevation::relaunch_elevated(&self.relaunch_args(true)) {
+                        Ok(()) => {
+                            self.status = "Restarting as Administrator…".into();
+                            self.close_requested = true;
+                        }
+                        Err(why) => self.error = Some(format!("{e}\n{why}")),
+                    }
+                } else {
+                    self.error = Some(e);
+                }
+            }
+        }
+    }
+
+    /// Command-line arguments that reproduce the current capture settings.
+    fn relaunch_args(&self, autostart: bool) -> Vec<String> {
+        let mut a = Vec::new();
+        if let Some(d) = self.devices.get(self.selected_device) {
+            a.push(if autostart { "--capture" } else { "--device" }.to_string());
+            a.push(d.name.clone());
+        }
+        if !self.bpf.trim().is_empty() {
+            a.push("--bpf".into());
+            a.push(self.bpf.trim().to_string());
+        }
+        if !self.promisc {
+            a.push("--no-promisc".into());
+        }
+        a
+    }
+
+    fn stop_capture(&mut self) {
+        if let Some(mut h) = self.capture.take() {
+            h.stop();
+            while let Ok(ev) = h.rx.try_recv() {
+                if let CaptureEvent::Packet(p) = ev {
+                    self.ingest(p);
+                }
+            }
+            self.status = format!("Stopped · {} packets", self.packets.len());
+            self.finish_streams();
+        }
+    }
+
+    fn finish_streams(&mut self) {
+        self.procs = None;
+        self.streams.flush_all();
+        self.stream_cache = None;
+        self.msg_cache = None;
+        self.hex_rows = None;
+    }
+
+    fn poll_capture(&mut self) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(h) = &self.capture {
+            for _ in 0..EVENTS_PER_FRAME {
+                match h.rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut done = disconnected;
+        for ev in events {
+            match ev {
+                CaptureEvent::Packet(p) => self.ingest(p),
+                CaptureEvent::Error(e) => {
+                    self.error = Some(format!("Capture error: {e}"));
+                    done = true;
+                }
+                CaptureEvent::Finished(msg) => {
+                    self.status = format!("{msg} · {} packets, {} streams", self.packets.len(), self.streams.streams.len());
+                    done = true;
+                }
+            }
+        }
+        if done {
+            self.capture = None;
+            self.finish_streams();
+        }
+    }
+
+    fn ingest(&mut self, mut p: ParsedPacket) {
+        p.index = self.packets.len();
+        if self.first_ts.is_none() {
+            self.first_ts = Some(p.ts);
+        }
+        self.total_bytes += p.wire_len as u64;
+        p.stream_id = self.streams.add(&p);
+        p.tcp_note = self.streams.last_note;
+        if let Some(n) = p.tcp_note {
+            p.info = format!("[{n}] {}", p.info);
+        }
+        if let (Some(pm), Some(proto), None) = (&self.procs, p.ip_proto, &p.process) {
+            p.process = pm.lookup(proto, p.src_port, p.dst_port);
+        }
+        if let Some(name) = &p.process {
+            self.any_process = true;
+            if let Some(s) = p.stream_id.and_then(|sid| self.streams.streams.get_mut(sid)) {
+                if s.process.is_none() {
+                    s.process = Some(name.clone());
+                }
+            }
+        }
+        if p.process.is_some() || p.tcp_note.is_some() {
+            let mut l = Layer::new("Analysis");
+            if let Some(n) = &p.process {
+                l.add("Program", n.to_string());
+            }
+            if let Some(n) = p.tcp_note {
+                l.add("TCP", n);
+            }
+            p.layers.push(l);
+        }
+        for (ip, name) in &p.learned_names {
+            if self.names.entry(*ip).or_default().insert(name.clone()) {
+                self.names_dirty = true;
+            }
+        }
+        let matched = self.filter.as_ref().map_or(true, |f| f.matches(&p, &self.names));
+        if matched {
+            self.filtered.push(p.index);
+            if let Some(sid) = p.stream_id {
+                mark_visible(&mut self.stream_visible, &mut self.visible_streams, sid);
+            }
+        }
+        self.packets.push(p);
+        if self.max_packets > 0 && self.packets.len() as u64 >= self.max_packets.max(1000) {
+            self.trim_oldest();
+        }
+    }
+
+    /// Memory limit reached: drop (or save) the oldest half and rebuild
+    /// conversations and the view from the newer half.
+    fn trim_oldest(&mut self) {
+        let half = self.packets.len() / 2;
+        let old: Vec<ParsedPacket> = self.packets.drain(..half).collect();
+        let newer = std::mem::take(&mut self.packets);
+        let mut note = format!("Memory limit: dropped the oldest {half} packets");
+        if let (Some(dir), Some(first)) = (self.autosave_dir.clone(), old.first()) {
+            let path = std::path::Path::new(&dir).join(format!("packetarium-{}.pcap", clock::file_stamp(first.ts)));
+            let res = std::fs::File::create(&path).and_then(|f| export::write_pcap(std::io::BufWriter::new(f), first.linktype, old.iter()));
+            match res {
+                Ok(n) => note = format!("Memory limit: saved the oldest {n} packets to {}", path.display()),
+                Err(e) => self.error = Some(format!("Could not save older packets to {}: {e}", path.display())),
+            }
+        }
+        drop(old);
+        self.clear();
+        for mut p in newer {
+            // Undo what ingest added; it's recomputed.
+            if let Some(n) = p.tcp_note.take() {
+                if let Some(rest) = p.info.strip_prefix(&format!("[{n}] ")) {
+                    p.info = rest.to_string();
+                }
+            }
+            p.layers.retain(|l| l.name != "Analysis");
+            self.ingest(p);
+        }
+        self.status = note;
+    }
+
+    // ───────────────────────────── filtering ─────────────────────────────
+
+    fn apply_filter(&mut self) {
+        self.filter_dirty = None;
+        match Filter::parse(&self.filter_text) {
+            Ok(f) => {
+                self.filter_error = None;
+                if let Some(f) = &f {
+                    for h in &f.hostnames {
+                        if self.resolving.insert(h.clone()) {
+                            self.pending_resolves += 1;
+                            let tx = self.resolve_tx.clone();
+                            let h = h.clone();
+                            std::thread::spawn(move || {
+                                use std::net::ToSocketAddrs;
+                                let ips: Vec<IpAddr> =
+                                    (h.as_str(), 0).to_socket_addrs().map(|it| it.map(|a| a.ip()).collect()).unwrap_or_default();
+                                let _ = tx.send((h, ips));
+                            });
+                        }
+                    }
+                }
+                self.filter = f;
+                self.refilter();
+            }
+            Err(e) => self.filter_error = Some(e),
+        }
+    }
+
+    fn set_filter(&mut self, text: String) {
+        self.filter_text = text;
+        self.apply_filter();
+    }
+
+    /// The text of one of the two filter boxes.
+    fn filter_text_of(&self, kind: FilterKind) -> &str {
+        match kind {
+            FilterKind::Display => &self.filter_text,
+            FilterKind::Capture => &self.bpf,
+        }
+    }
+
+    fn set_filter_of(&mut self, kind: FilterKind, text: String) {
+        match kind {
+            FilterKind::Display => self.set_filter(text),
+            FilterKind::Capture => {
+                self.bpf = text;
+                self.note_bpf_change();
+            }
+        }
+    }
+
+    /// Append a condition to a filter box with && or ||.
+    fn add_clause_to(&mut self, kind: FilterKind, expr: &str, join: &str) {
+        let cur = self.filter_text_of(kind).trim().to_string();
+        let text = if cur.is_empty() {
+            expr.to_string()
+        } else if join == "&&" && (cur.contains("||") || cur.to_lowercase().contains(" or ")) {
+            format!("({cur}) && {expr}")
+        } else {
+            format!("{cur} {join} {expr}")
+        };
+        self.set_filter_of(kind, text);
+    }
+
+    fn maybe_apply_live_filter(&mut self, ctx: &egui::Context) {
+        if let Some(t) = self.filter_dirty {
+            let elapsed = t.elapsed();
+            if elapsed >= LIVE_FILTER_DELAY {
+                self.apply_filter();
+            } else {
+                ctx.request_repaint_after(LIVE_FILTER_DELAY - elapsed);
+            }
+        }
+    }
+
+    fn refilter(&mut self) {
+        self.filtered.clear();
+        self.filter_gen += 1;
+        self.visible_streams.clear();
+        self.stream_visible = vec![false; self.streams.streams.len()];
+        for p in &self.packets {
+            if self.filter.as_ref().map_or(true, |f| f.matches(p, &self.names)) {
+                self.filtered.push(p.index);
+                if let Some(sid) = p.stream_id {
+                    mark_visible(&mut self.stream_visible, &mut self.visible_streams, sid);
+                }
+            }
+        }
+        self.names_dirty = false;
+        self.last_refilter = Instant::now();
+    }
+
+    fn poll_resolver(&mut self) {
+        while let Ok((host, ips)) = self.resolve_rx.try_recv() {
+            self.pending_resolves = self.pending_resolves.saturating_sub(1);
+            for ip in ips {
+                if self.names.entry(ip).or_default().insert(host.clone()) {
+                    self.names_dirty = true;
+                }
+            }
+        }
+        let uses_names = self.filter.as_ref().map_or(false, |f| f.uses_names);
+        if self.names_dirty && uses_names && self.last_refilter.elapsed() > Duration::from_millis(700) {
+            self.refilter();
+        } else if !uses_names {
+            self.names_dirty = false;
+        }
+    }
+
+    fn note_bpf_change(&mut self) {
+        if self.capture.is_some() && self.bpf.trim() != self.active_bpf_text {
+            self.status = "Capture filter changed: it applies on the next Start".into();
+        }
+    }
+
+    fn save_filter(&mut self, kind: FilterKind, name: String, filter: String) {
+        let filter = filter.trim().to_string();
+        if filter.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.saved.iter_mut().find(|f| f.kind == kind && f.filter == filter) {
+            if !name.is_empty() {
+                existing.name = name;
+            }
+        } else {
+            self.saved.push(SavedFilter { kind, name, filter });
+        }
+        self.persist_saved();
+    }
+
+    fn persist_saved(&mut self) {
+        match saved::store(&self.saved) {
+            Ok(()) => self.status = "Saved filters updated".into(),
+            Err(e) => self.error = Some(format!("Could not save filters: {e}")),
+        }
+    }
+
+    fn set_builder_target(&mut self, k: FilterKind) {
+        if self.builder_target != k {
+            self.builder_target = k;
+            self.builder_field = 0;
+            self.builder_op = 0;
+            self.builder_value.clear();
+        }
+    }
+
+    fn open_popup(&mut self, kind: FilterKind) {
+        self.popup = Some(kind);
+        self.set_builder_target(kind);
+    }
+
+    /// Translate + validate the capture filter in the background whenever its text changes.
+    fn request_bpf_check(&mut self) {
+        let text = self.bpf.trim().to_string();
+        let done = self.bpf_check.as_ref().map_or(false, |(t, _)| *t == text);
+        if done || self.bpf_pending.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        self.bpf_pending = Some(text.clone());
+        let tx = self.bpf_tx.clone();
+        std::thread::spawn(move || {
+            let r = filter::capture_filter_to_bpf(&text).and_then(|kernel| capture::check_bpf(&kernel).map(|_| kernel));
+            let _ = tx.send((text, r));
+        });
+    }
+
+    fn poll_bpf_check(&mut self) {
+        while let Ok((text, result)) = self.bpf_rx.try_recv() {
+            if self.bpf_pending.as_deref() == Some(text.as_str()) {
+                self.bpf_pending = None;
+            }
+            if text == self.bpf.trim() {
+                self.bpf_check = Some((text, result));
+            }
+        }
+    }
+
+    fn names_for(&self, ip: Option<IpAddr>) -> String {
+        ip.and_then(|ip| self.names.get(&ip)).map(|s| s.iter().take(4).cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default()
+    }
+
+    fn rel_time(&self, ts: f64) -> f64 {
+        ts - self.first_ts.unwrap_or(ts)
+    }
+
+    // ───────────────────────────── UI: toolbar ─────────────────────────────
+
+    fn toolbar(&mut self, root: &mut egui::Ui) {
+        let frame = egui::Frame::side_top_panel(root.style()).inner_margin(egui::Margin::symmetric(12, 8));
+        egui::Panel::top("toolbar").frame(frame).show(root, |ui| {
+            let running = self.capture.is_some();
+            let mut refresh = false;
+            let mut start = false;
+            let mut stop = false;
+            let mut clear = false;
+            let mut elevate = false;
+            let mut open_file = false;
+            let mut open_popup: Option<FilterKind> = None;
+            let mut clear_display = false;
+            let mut clear_capture = false;
+            let mut export: Option<ExportKind> = None;
+            let mut open_recent: Option<String> = None;
+
+            // ── CAPTURE: where packets come from ──
+            ui.horizontal(|ui| {
+                section_label(ui, "CAPTURE");
+                ui.add_space(6.0);
+                // Buttons on the right first, so the source controls can use the rest.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(IconButton::new(Icon::Close, "Clear")).on_hover_text("Forget all captured packets").clicked() {
+                        clear = true;
+                    }
+                    ui.add_enabled_ui(!self.filtered.is_empty(), |ui| {
+                        ui.menu_button("Export ▾", |ui| {
+                            for (kind, label) in [
+                                (ExportKind::Pcap, "Shown packets as .pcap…  (Ctrl+S)"),
+                                (ExportKind::PacketsCsv, "Shown packets as CSV…"),
+                                (ExportKind::PacketsJson, "Shown packets as JSON (with layers)…"),
+                                (ExportKind::StreamsCsv, "Shown streams as CSV…"),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    export = Some(kind);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                    if !self.recent.is_empty() {
+                        ui.add_enabled_ui(!running, |ui| {
+                            ui.menu_button("Recent ▾", |ui| {
+                                for path in &self.recent {
+                                    let name = std::path::Path::new(path).file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned());
+                                    if ui.button(name).on_hover_text(path).clicked() {
+                                        open_recent = Some(path.clone());
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("Clear this list").clicked() {
+                                    self.recent.clear();
+                                    ui.close();
+                                }
+                            });
+                        });
+                    }
+                    if ui
+                        .add_enabled(!running, IconButton::new(Icon::Import, "Import…"))
+                        .on_hover_text("Open a .pcap / .pcapng capture file (Ctrl+O, or drop a file on the window)")
+                        .clicked()
+                    {
+                        open_file = true;
+                    }
+                    ui.add_space(8.0);
+                    if running {
+                        let b = IconButton::new(Icon::Stop, RichText::new("Stop").strong().color(Color32::WHITE)).fill(with_alpha(theme::BAD, 210));
+                        if ui.add(b).on_hover_text("Stop capturing (Ctrl+E)").clicked() {
+                            stop = true;
+                        }
+                    } else {
+                        let b = IconButton::new(Icon::Play, RichText::new("Start").strong().color(Color32::from_rgb(4, 20, 14))).fill(theme::GOOD);
+                        if ui.add(b).on_hover_text("Start capturing on this interface (Ctrl+E)").clicked() {
+                            start = true;
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add_enabled_ui(!running, |ui| {
+                            {
+                                let reserve = if self.elevated { 140.0 } else { 270.0 };
+                                let w = (ui.available_width() - reserve).clamp(140.0, 560.0);
+                                let sel = self
+                                    .devices
+                                    .get(self.selected_device)
+                                    .map(|d| d.label())
+                                    .unwrap_or_else(|| "(no interfaces found)".into());
+                                egui::ComboBox::from_id_salt("device").width(w).selected_text(sel).show_ui(ui, |ui| {
+                                    for (i, d) in self.devices.iter().enumerate() {
+                                        ui.selectable_value(&mut self.selected_device, i, d.label()).on_hover_text(&d.name);
+                                    }
+                                });
+                                if ui.add(IconButton::new(Icon::Refresh, "")).on_hover_text("Refresh the interface list").clicked() {
+                                    refresh = true;
+                                }
+                                ui.checkbox(&mut self.promisc, "Promiscuous")
+                                    .on_hover_text("Also capture packets addressed to other machines on the network");
+                                sticky_menu(ui, "Options ▾", |ui| {
+                                    ui.label(RichText::new("Keep in memory").strong());
+                                    for (n, label) in [
+                                        (0u64, "Unlimited"),
+                                        (100_000, "100,000 packets"),
+                                        (500_000, "500,000 packets"),
+                                        (1_000_000, "1,000,000 packets"),
+                                        (5_000_000, "5,000,000 packets"),
+                                    ] {
+                                        ui.radio_value(&mut self.max_packets, n, label);
+                                    }
+                                    ui.label(RichText::new("When the limit is reached, the oldest half is dropped.").small().color(theme::WEAK));
+                                    ui.separator();
+                                    let mut save = self.autosave_dir.is_some();
+                                    if ui.checkbox(&mut save, "Save dropped packets to a folder (.pcap)").changed() {
+                                        self.autosave_dir = if save {
+                                            rfd::FileDialog::new().set_title("Folder for older packets").pick_folder().map(|d| d.display().to_string())
+                                        } else {
+                                            None
+                                        };
+                                        ui.close();
+                                    }
+                                    if let Some(d) = &self.autosave_dir {
+                                        ui.label(RichText::new(d.as_str()).small().color(theme::WEAK));
+                                    }
+                                });
+                                if !self.elevated
+                                    && ui
+                                        .button("🛡 Run as admin")
+                                        .on_hover_text(
+                                            "Restart with Administrator rights (needed for live capture unless the capture driver \
+                                             allows normal users). Start does this automatically when it's needed.",
+                                        )
+                                        .clicked()
+                                {
+                                    elevate = true;
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+
+            // ── FILTERS: what gets captured, and what is shown ──
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                section_label(ui, "FILTERS");
+                let cap_w = (ui.available_width() * 0.30).clamp(170.0, 360.0);
+                ui.label(RichText::new("Capture").color(theme::WEAK));
+                let bpf_text = self.bpf.trim().to_string();
+                let check = self.bpf_check.as_ref().filter(|(t, _)| *t == bpf_text).map(|(_, r)| r.clone());
+                let bad = matches!(check, Some(Err(_)));
+                let r = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.bpf)
+                            .id(egui::Id::unique(CAPTURE_FILTER_ID))
+                            .hint_text("capture everything")
+                            .desired_width(cap_w)
+                            .font(egui::TextStyle::Monospace)
+                            .text_color_opt(if bad { Some(theme::BAD) } else { None }),
+                    )
+                    .on_hover_text(
+                        "What gets captured at all, decided before packets reach the app.\n\
+                         Same syntax as the display filter, e.g. host == 10.0.0.5 && port == 443.\n\
+                         Click to open the filter builder.",
+                    );
+                self.filter_rects[1] = r.rect;
+                if r.clicked() || r.gained_focus() {
+                    open_popup = Some(FilterKind::Capture);
+                }
+                if r.changed() {
+                    self.note_bpf_change();
+                }
+                if !bpf_text.is_empty() {
+                    match &check {
+                        Some(Ok(k)) => {
+                            let tip = if *k == bpf_text { "Valid capture filter".to_string() } else { format!("Valid · kernel filter: {k}") };
+                            chip(ui, "✓", theme::GOOD).on_hover_text(tip);
+                        }
+                        Some(Err(e)) => {
+                            chip(ui, "✗", theme::BAD).on_hover_text(e.clone());
+                        }
+                        None => {
+                            chip(ui, "…", theme::WEAK);
+                        }
+                    }
+                    if ui.small_button("✕").on_hover_text("Clear the capture filter").clicked() {
+                        clear_capture = true;
+                    }
+                }
+
+                ui.add_space(14.0);
+                ui.label(RichText::new("Display").color(theme::WEAK));
+                let w = (ui.available_width() - 150.0).max(160.0);
+                let r = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.filter_text)
+                            .id(egui::Id::unique(DISPLAY_FILTER_ID))
+                            .hint_text("show all packets · click to build a filter")
+                            .desired_width(w)
+                            .font(egui::TextStyle::Monospace)
+                            .text_color_opt(if self.filter_error.is_some() { Some(theme::BAD) } else { None }),
+                    )
+                    .on_hover_text("Which captured packets are shown; applies as you type (Ctrl+F).\nClick to open the filter builder.");
+                self.filter_rects[0] = r.rect;
+                if r.clicked() || r.gained_focus() {
+                    open_popup = Some(FilterKind::Display);
+                }
+                if r.changed() {
+                    self.filter_dirty = Some(Instant::now());
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.apply_filter();
+                    self.popup = None;
+                }
+                if let Some(e) = &self.filter_error {
+                    chip(ui, "✗ not applied", theme::BAD).on_hover_text(e);
+                } else if self.filter_dirty.is_some() {
+                    chip(ui, "…", theme::WEAK);
+                } else if self.filter.is_some() {
+                    chip(ui, "✓ active", theme::GOOD);
+                } else {
+                    chip(ui, "showing all", theme::WEAK);
+                }
+                if !self.filter_text.is_empty() && ui.small_button("✕").on_hover_text("Clear the display filter").clicked() {
+                    clear_display = true;
+                }
+            });
+            if let Some(e) = &self.filter_error {
+                ui.label(RichText::new(format!("Display filter: {e}")).color(theme::BAD).small());
+            }
+
+            // ── Views ──
+            let mut choose_keylog = false;
+            let mut setup_keylog = false;
+            let mut forget_keylog = false;
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let pk = format!("Packets   {} / {}", self.filtered.len(), self.packets.len());
+                let st = format!("Streams   {} / {}", self.visible_streams.len(), self.streams.streams.len());
+                for (tab, icon, text, key) in [
+                    (Tab::Packets, Icon::List, pk, "Ctrl+1"),
+                    (Tab::Streams, Icon::Swap, st, "Ctrl+2"),
+                    (Tab::Overview, Icon::Spark, "Overview".to_string(), "Ctrl+3"),
+                ] {
+                    if ui.add(IconButton::selectable(self.tab == tab, icon, RichText::new(text).size(15.0))).on_hover_text(key).clicked() {
+                        self.tab = tab;
+                    }
+                }
+                if !self.active_bpf_text.is_empty() && !self.packets.is_empty() {
+                    ui.add_space(8.0);
+                    chip(ui, format!("captured with: {}", self.active_bpf_text), theme::WARN).on_hover_text(format!(
+                        "Kernel filter: {}\nOther traffic was never captured. Clear the capture filter and start again to capture everything.",
+                        self.active_bpf
+                    ));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let keys_label = match &self.keylog {
+                        Some(k) => format!("HTTPS keys ({}) ▾", k.keys.len()),
+                        None => "HTTPS keys ▾".to_string(),
+                    };
+                    ui.menu_button(keys_label, |ui| {
+                        ui.set_max_width(380.0);
+                        match &self.keylog {
+                            Some(k) => {
+                                ui.label(RichText::new("Decrypting with").strong());
+                                ui.label(RichText::new(k.path.as_str()).small().color(theme::WEAK));
+                                ui.label(format!("Keys for {} connections (re-read when the file changes)", k.keys.len()));
+                            }
+                            None => {
+                                ui.label("HTTPS is encrypted. With the session keys that browsers and many apps can log, Packetarium decrypts it (TLS 1.2 / 1.3, HTTP/1 and HTTP/2).");
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Choose a key log file…").clicked() {
+                            choose_keylog = true;
+                            ui.close();
+                        }
+                        if cfg!(windows)
+                            && ui
+                                .button("Make browsers log their keys (your user)…")
+                                .on_hover_text("Sets SSLKEYLOGFILE for your user and loads that file. Restart the browser afterwards.")
+                                .clicked()
+                        {
+                            setup_keylog = true;
+                            ui.close();
+                        }
+                        if !cfg!(windows) {
+                            ui.label(
+                                RichText::new("To log browser keys, start the browser with SSLKEYLOGFILE=~/sslkeys.log set, then choose that file here.")
+                                    .small()
+                                    .color(theme::WEAK),
+                            );
+                        }
+                        if self.keylog.is_some() && ui.button("Stop decrypting").clicked() {
+                            forget_keylog = true;
+                            ui.close();
+                        }
+                        ui.label(
+                            RichText::new("Only connections made while keys were being logged can be decrypted. Keep the key file private: it unlocks that traffic.")
+                                .small()
+                                .color(theme::WEAK),
+                        );
+                    });
+                    if self.tab != Tab::Overview
+                        && ui.add(IconButton::selectable(self.find.open, Icon::Search, "Find")).on_hover_text("Find text, hex bytes or a regex (Ctrl+F)").clicked()
+                    {
+                        self.find.open = !self.find.open;
+                        self.find.focus = self.find.open;
+                    }
+                    if self.tab == Tab::Packets {
+                        sticky_menu(ui, "Columns ▾", |ui| {
+                            ui.label(RichText::new("Time column").strong());
+                            for t in TimeFmt::ALL {
+                                ui.radio_value(&mut self.time_fmt, t, t.label());
+                            }
+                            ui.separator();
+                            if ui.button("Colouring rules…").clicked() {
+                                self.show_color_rules = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            ui.label(RichText::new("Columns").strong());
+                            for c in Col::ALL {
+                                if c == Col::Info {
+                                    continue;
+                                }
+                                let mut on = self.columns.contains(&c);
+                                if ui.checkbox(&mut on, c.title()).changed() {
+                                    if on {
+                                        self.columns.push(c);
+                                    } else {
+                                        self.columns.retain(|x| *x != c);
+                                    }
+                                }
+                            }
+                        });
+                        ui.checkbox(&mut self.autoscroll, "Follow new packets");
+                    }
+                });
+            });
+            if self.find.open && self.tab != Tab::Overview {
+                self.find_bar(ui);
+            }
+            if choose_keylog {
+                if let Some(p) = rfd::FileDialog::new().set_title("TLS key log file").add_filter("Key log", &["log", "txt", "keys"]).add_filter("All files", &["*"]).pick_file() {
+                    self.load_keylog(p.display().to_string());
+                }
+            }
+            if setup_keylog {
+                self.setup_browser_keylog();
+            }
+            if forget_keylog {
+                self.keylog = None;
+                self.decrypted.clear();
+                self.invalidate_stream_views();
+            }
+
+            if refresh {
+                self.refresh_devices();
+            }
+            if elevate {
+                match elevation::relaunch_elevated(&self.relaunch_args(false)) {
+                    Ok(()) => self.close_requested = true,
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            if open_file {
+                self.open_file_dialog();
+            }
+            if start {
+                // Start is always live capture; files come in through Import.
+                self.source = SourceKind::Device;
+                self.start_capture();
+            }
+            if stop {
+                self.stop_capture();
+            }
+            if clear {
+                self.clear();
+            }
+            if clear_capture {
+                self.bpf.clear();
+                self.note_bpf_change();
+            }
+            if clear_display {
+                self.set_filter(String::new());
+            }
+            if let Some(k) = open_popup {
+                self.open_popup(k);
+            }
+            if let Some(k) = export {
+                self.export(k);
+            }
+            if let Some(path) = open_recent {
+                self.open_path(path);
+            }
+        });
+    }
+
+    /// The builder dropdown under whichever filter box was clicked.
+    fn filter_popup(&mut self, ctx: &egui::Context) {
+        let Some(kind) = self.popup else { return };
+        let anchor = self.filter_rects[kind_index(kind)];
+        if !anchor.is_positive() {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let width = anchor.width().max(640.0).min(screen.width() - 24.0);
+        let x = anchor.left().min(screen.right() - width - 12.0).max(screen.left() + 12.0);
+        let pos = pos2(x, anchor.bottom() + 6.0);
+        let max_h = (screen.bottom() - pos.y - 48.0).max(180.0);
+        let area = egui::Area::new(egui::Id::unique("filter_popup")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+            egui::Frame::popup(ui.style())
+                .fill(rgba(14, 15, 38, 250))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(width - 28.0);
+                    egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| self.builder_contents(ui, kind));
+                });
+        });
+        let rect = area.response.rect;
+        let (esc, press) =
+            ctx.input(|i| (i.key_pressed(egui::Key::Escape), if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None }));
+        // Combo boxes / context menus inside the builder are separate popups; don't close under them.
+        let child_popup = ctx.any_popup_open();
+        if esc {
+            self.popup = None;
+        } else if let Some(p) = press {
+            if !rect.contains(p) && !anchor.contains(p) && !child_popup {
+                self.popup = None;
+            }
+        }
+    }
+
+    /// Contents of the filter builder for one filter box.
+    fn builder_contents(&mut self, ui: &mut egui::Ui, kind: FilterKind) {
+        let capture = kind == FilterKind::Capture;
+        if self.builder_target != kind {
+            self.set_builder_target(kind);
+        }
+        let mut add: Option<(String, &'static str)> = None;
+        let mut set: Option<String> = None;
+        let mut save: Option<(String, String)> = None;
+        let mut delete: Option<usize> = None;
+        let mut restart = false;
+        let mut close = false;
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(if capture { "Capture filter" } else { "Display filter" }).strong().size(16.0).color(theme::TEXT));
+            ui.label(
+                RichText::new(if capture {
+                    "what gets captured at all · applied when a capture starts"
+                } else {
+                    "which captured packets are shown · applies as you type"
+                })
+                .small()
+                .color(theme::WEAK),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✕").on_hover_text("Close (Esc)").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if capture {
+            let text = self.bpf.trim();
+            match &self.bpf_check {
+                Some((t, Ok(k))) if t == text && !k.is_empty() && k != t => {
+                    ui.label(RichText::new(format!("kernel filter: {k}")).small().monospace().color(theme::ACCENT2));
+                }
+                Some((t, Err(e))) if t == text => {
+                    ui.label(RichText::new(e).small().color(theme::BAD));
+                }
+                _ => {}
+            }
+            if self.capture.is_some() && self.bpf.trim() != self.active_bpf_text {
+                ui.horizontal(|ui| {
+                    chip(ui, "changes apply on the next Start", theme::WARN);
+                    if ui
+                        .button("↻ Restart capture now")
+                        .on_hover_text("Stops this capture, clears its packets and starts again with the new filter")
+                        .clicked()
+                    {
+                        restart = true;
+                    }
+                });
+            }
+        }
+
+        // Saved filters of this kind.
+        section(ui, "SAVED FILTERS");
+        let saved_here: Vec<(usize, SavedFilter)> =
+            self.saved.iter().enumerate().filter(|(_, f)| f.kind == kind).map(|(i, f)| (i, f.clone())).collect();
+        ui.horizontal_wrapped(|ui| {
+            if saved_here.is_empty() {
+                ui.label(RichText::new("None yet. Use \"Save this filter\" at the bottom to keep one.").small().color(theme::WEAK));
+            }
+            for (i, f) in &saved_here {
+                if chip(ui, f.label(), theme::GOOD).on_hover_text(format!("{}\nclick to use it", f.filter)).clicked() {
+                    set = Some(f.filter.clone());
+                }
+                if ui.small_button("✕").on_hover_text(format!("Delete \"{}\"", f.label())).clicked() {
+                    delete = Some(*i);
+                }
+            }
+        });
+
+        // Field / operator / value.
+        section(ui, "ADD A CONDITION");
+        ui.horizontal_wrapped(|ui| {
+            let fields: Vec<&(&str, &str, &[&str], &str, bool)> = BUILDER_FIELDS.iter().filter(|f| !capture || f.4).collect();
+            let idx = self.builder_field.min(fields.len() - 1);
+            let (fname, fdesc, all_ops, hint, _) = *fields[idx];
+            let ops: Vec<&str> = all_ops.iter().copied().filter(|o| !capture || !matches!(*o, "contains" | "~")).collect();
+            egui::ComboBox::from_id_salt(("builder_field", capture))
+                .selected_text(fname)
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for (i, (n, d, _, _, _)) in fields.iter().enumerate() {
+                        if ui.selectable_value(&mut self.builder_field, i, format!("{n}   — {d}")).changed() {
+                            self.builder_op = 0;
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(fdesc);
+            let op_idx = self.builder_op.min(ops.len() - 1);
+            egui::ComboBox::from_id_salt(("builder_op", capture)).selected_text(ops[op_idx]).width(80.0).show_ui(ui, |ui| {
+                for (i, o) in ops.iter().enumerate() {
+                    ui.selectable_value(&mut self.builder_op, i, *o);
+                }
+            });
+            let resp = ui.add(egui::TextEdit::singleline(&mut self.builder_value).hint_text(hint).desired_width(240.0));
+            let value = self.builder_value.trim();
+            let expr = if value.is_empty() {
+                String::new()
+            } else {
+                let v = if matches!(fname, "payload" | "info") && !(value.starts_with("0x") || value.starts_with('"')) {
+                    format!("\"{}\"", value.replace('"', "\\\""))
+                } else {
+                    value.to_string()
+                };
+                format!("{fname} {} {v}", ops[op_idx])
+            };
+            let ready = !expr.is_empty();
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_enabled_ui(ready, |ui| {
+                if ui.button("+ and").on_hover_text("Both conditions must match (Enter)").clicked() || (enter && ready) {
+                    add = Some((expr.clone(), "&&"));
+                }
+                if ui.button("+ or").on_hover_text("Either condition may match").clicked() {
+                    add = Some((expr.clone(), "||"));
+                }
+                if ui.button("+ and not").on_hover_text("Exclude what matches this condition").clicked() {
+                    add = Some((format!("!({expr})"), "&&"));
+                }
+            });
+        });
+
+        section(ui, "QUICK PICKS");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Protocols").color(theme::WEAK));
+            let list: &[&str] = if capture { CAPTURE_PROTOS } else { QUICK_PROTOS };
+            for p in list {
+                if chip(ui, *p, theme::proto_color(p)).on_hover_text(format!("+ and {p}")).clicked() {
+                    add = Some((p.to_string(), "&&"));
+                }
+            }
+        });
+        // Busiest servers (by bytes), so you can click one instead of typing it.
+        let mut top: Vec<(u64, String, IpAddr)> = self
+            .streams
+            .streams
+            .iter()
+            .map(|s| {
+                let name = self.names.get(&s.server.0).and_then(|n| n.iter().next().cloned());
+                (s.bytes_client + s.bytes_server, name.unwrap_or_else(|| s.server.0.to_string()), s.server.0)
+            })
+            .collect();
+        top.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut seen = HashSet::new();
+        let hosts: Vec<(u64, String, IpAddr)> = top.into_iter().filter(|(_, h, _)| seen.insert(h.clone())).take(8).collect();
+        if !hosts.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Busiest hosts").color(theme::WEAK));
+                for (bytes, label, ip) in hosts {
+                    // Names are resolved when a capture starts; an IP is more reliable there.
+                    let expr = if capture { format!("host == {ip}") } else { format!("host == {label}") };
+                    if chip(ui, &label, theme::ACCENT2).on_hover_text(format!("{} · + and {expr}", human_bytes(bytes))).clicked() {
+                        add = Some((expr, "&&"));
+                    }
+                }
+            });
+        }
+
+        section(ui, "EXAMPLES");
+        ui.horizontal_wrapped(|ui| {
+            let examples: &[(&str, &str)] = if capture { CAPTURE_EXAMPLES } else { EXAMPLES };
+            for (ex, desc) in examples {
+                let r = chip(ui, *ex, theme::ACCENT).on_hover_text(format!("{desc}\nclick to use · right-click to save"));
+                if r.clicked() {
+                    set = Some(ex.to_string());
+                }
+                r.context_menu(|ui| {
+                    if ui.button("★ Save to my filters").clicked() {
+                        save = Some((desc.to_string(), ex.to_string()));
+                        ui.close();
+                    }
+                });
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            let cur = self.filter_text_of(kind).trim().to_string();
+            ui.label(RichText::new("Save this filter as").color(theme::WEAK));
+            ui.add(egui::TextEdit::singleline(&mut self.save_name).hint_text("name (optional)").desired_width(200.0));
+            if ui
+                .add_enabled(!cur.is_empty(), egui::Button::new("★ Save"))
+                .on_hover_text("Keep the current filter in your saved filters")
+                .clicked()
+            {
+                save = Some((self.save_name.trim().to_string(), cur));
+            }
+        });
+        let help = if capture {
+            "Supports addresses, ports, protocols (tcp, udp, dns, icmp, arp, ipv6) and length. \
+             Raw BPF such as net 10.0.0.0/8 also works. Press F1 for the full cheat sheet."
+        } else {
+            "Combine with && (and), || (or), ! (not) and parentheses. Right-click a packet or stream to filter by it. F1: cheat sheet."
+        };
+        ui.label(RichText::new(help).small().color(theme::WEAK));
+
+        if close {
+            self.popup = None;
+        }
+        if let Some((e, join)) = add {
+            self.add_clause_to(kind, &e, join);
+            self.builder_value.clear();
+        }
+        if let Some(f) = set {
+            self.set_filter_of(kind, f);
+        }
+        if let Some((name, f)) = save {
+            self.save_filter(kind, name, f);
+            self.save_name.clear();
+        }
+        if let Some(i) = delete {
+            self.saved.remove(i);
+            self.persist_saved();
+        }
+        if restart {
+            self.start_capture();
+        }
+    }
+
+    fn status_bar(&mut self, root: &mut egui::Ui) {
+        let frame = egui::Frame::side_top_panel(root.style()).inner_margin(egui::Margin::symmetric(12, 4));
+        egui::Panel::bottom("status").frame(frame).show(root, |ui| {
+            if let Some(e) = self.error.clone() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("⚠ {e}")).color(theme::BAD));
+                    if ui.small_button("dismiss").clicked() {
+                        self.error = None;
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                if self.capture.is_some() {
+                    ui.spinner();
+                }
+                ui.label(RichText::new(&self.status).color(theme::WEAK));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.elevated && cfg!(windows) {
+                        chip(ui, "🛡 admin", theme::GOOD).on_hover_text("Running with Administrator rights");
+                    }
+                    chip(ui, format!("{} hostnames", self.names.values().map(|s| s.len()).sum::<usize>()), theme::ACCENT);
+                    chip(ui, human_bytes(self.total_bytes), theme::ACCENT2);
+                    chip(ui, format!("{} packets", self.packets.len()), theme::TEXT);
+                });
+            });
+        });
+    }
+
+    // ───────────────────────────── UI: welcome / overview / help ─────────────────────────────
+
+    fn welcome(&mut self, root: &mut egui::Ui) {
+        let mut start = false;
+        let mut open = false;
+        egui::CentralPanel::default().show(root, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.10).max(16.0));
+                if let Some(tex) = &self.logo {
+                    ui.add(egui::Image::new((tex.id(), vec2(96.0, 96.0))));
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new(crate::APP_NAME).size(30.0).strong().color(theme::TEXT));
+                ui.label(
+                    RichText::new("See what's happening on your network: packets, conversations and the data inside them.")
+                        .color(theme::WEAK),
+                );
+                ui.add_space(20.0);
+                egui::Frame::default().fill(theme::CARD).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::same(18)).show(
+                    ui,
+                    |ui| {
+                        ui.set_max_width(600.0);
+                        ui.vertical(|ui| {
+                            step(ui, "1", "Pick where packets come from", "a network interface, or a capture file");
+                            step(ui, "2", "Optionally narrow it down", "click a filter box to build a filter, no syntax needed");
+                            step(ui, "3", "Start and explore", "click packets, follow conversations, read the decoded data");
+                        });
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(d) = self.devices.get(self.selected_device) {
+                                let text = format!("Capture on {}", short(&d.label(), 42));
+                                let b = IconButton::new(Icon::Play, RichText::new(text).strong().color(Color32::from_rgb(4, 20, 14)))
+                                    .fill(theme::GOOD);
+                                if ui.add(b).clicked() {
+                                    start = true;
+                                }
+                            }
+                            if ui.add(IconButton::new(Icon::Import, "Import a capture file…")).clicked() {
+                                open = true;
+                            }
+                        });
+                    },
+                );
+                ui.add_space(14.0);
+                ui.label(RichText::new("Press F1 any time for keyboard shortcuts and the filter cheat sheet.").small().color(theme::WEAK));
+            });
+        });
+        if start {
+            self.source = SourceKind::Device;
+            self.start_capture();
+        }
+        if open {
+            self.open_file_dialog();
+        }
+    }
+
+    fn ensure_stats(&mut self) {
+        let key = (self.filter_gen, self.filtered.len(), self.visible_streams.len());
+        if let Some(c) = &self.stats {
+            if c.key == key || (self.capture.is_some() && c.built_at.elapsed() < Duration::from_secs(1)) {
+                return;
+            }
+        }
+        let stats = overview::compute(&self.packets, &self.filtered, &self.streams, &self.visible_streams);
+        self.stats = Some(StatsCache { key, built_at: Instant::now(), stats });
+    }
+
+    fn overview_view(&mut self, root: &mut egui::Ui) {
+        self.ensure_stats();
+        let mut new_filter: Option<String> = None;
+        let mut open: Option<usize> = None;
+        let first_ts = self.first_ts.unwrap_or(0.0);
+        egui::CentralPanel::default().show(root, |ui| {
+            let Some(c) = &self.stats else { return };
+            let st = &c.stats;
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                if st.packets == 0 {
+                    ui.add_space(30.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("Nothing to summarise yet, or no packets match the display filter.").color(theme::WEAK));
+                    });
+                    return;
+                }
+                let dur = st.duration();
+                ui.horizontal_wrapped(|ui| {
+                    stat_card(ui, "Packets", &st.packets.to_string());
+                    stat_card(ui, "Data", &human_bytes(st.bytes));
+                    stat_card(ui, "Duration", &format_duration(dur));
+                    let rate = if dur > 0.0 { format!("{}/s", human_bytes((st.bytes as f64 / dur) as u64)) } else { "–".into() };
+                    stat_card(ui, "Average rate", &rate);
+                    stat_card(ui, "Conversations", &self.visible_streams.len().to_string());
+                    stat_card(ui, "Hosts", &st.host_count.to_string());
+                });
+                ui.add_space(10.0);
+                card(ui, "Traffic over time", |ui| timeline(ui, st, first_ts));
+                ui.add_space(10.0);
+                ui.columns(2, |cols| {
+                    card(&mut cols[0], "Protocols", |ui| {
+                        let max = st.protos.first().map_or(1, |p| p.2).max(1);
+                        for (p, n, b) in st.protos.iter().take(12) {
+                            let r = bar_row(
+                                ui,
+                                &p.to_ascii_uppercase(),
+                                *b as f32 / max as f32,
+                                &format!("{} · {n} pkts", human_bytes(*b)),
+                                theme::proto_color(p),
+                            );
+                            if r.on_hover_text(format!("Click to show only {p}")).clicked() {
+                                new_filter = Some(p.to_string());
+                            }
+                        }
+                    });
+                    card(&mut cols[1], "Top hosts", |ui| {
+                        let max = st.hosts.first().map_or(1, |h| h.1).max(1);
+                        for (hi, (ip, b, n)) in st.hosts.iter().enumerate() {
+                            let name = self.names_for(Some(*ip));
+                            let label = if name.is_empty() { ip.to_string() } else { format!("{name}  ({ip})") };
+                            let r = bar_row(ui, &label, *b as f32 / max as f32, &format!("{} · {n} pkts", human_bytes(*b)), theme::ACCENT2);
+                            if let Some(series) = st.host_series.get(hi) {
+                                let area = Rect::from_min_size(
+                                    pos2(r.rect.right() - 290.0, r.rect.top() + 3.0),
+                                    vec2(90.0, r.rect.height() - 6.0),
+                                );
+                                if area.left() > r.rect.left() + 160.0 {
+                                    sparkline(ui.painter(), area, &[(series.as_slice(), theme::ACCENT2)]);
+                                }
+                            }
+                            if r.on_hover_text(format!("Click to filter: host == {ip}")).clicked() {
+                                new_filter = Some(format!("host == {ip}"));
+                            }
+                        }
+                    });
+                });
+                if !st.programs.is_empty() || !st.problems.is_empty() {
+                    ui.add_space(10.0);
+                    ui.columns(2, |cols| {
+                        card(&mut cols[0], "Programs", |ui| {
+                            if st.programs.is_empty() {
+                                ui.label(RichText::new("Programs are known for live captures.").color(theme::WEAK));
+                            }
+                            let max = st.programs.first().map_or(1, |p| p.1).max(1);
+                            for (name, b, n) in &st.programs {
+                                let r =
+                                    bar_row(ui, name, *b as f32 / max as f32, &format!("{} · {n} pkts", human_bytes(*b)), theme::ACCENT2);
+                                if r.on_hover_text(format!("Click to filter: process == {name}")).clicked() {
+                                    new_filter = Some(format!("process == \"{name}\""));
+                                }
+                            }
+                        });
+                        card(&mut cols[1], "TCP problems", |ui| {
+                            if st.problems.is_empty() {
+                                ui.label(RichText::new("No retransmissions, resets or zero windows.").color(theme::GOOD));
+                            }
+                            let max = st.problems.first().map_or(1, |p| p.1).max(1);
+                            for (note, n) in &st.problems {
+                                let word = TCP_NOTES.iter().find(|(_, v)| v == note).map_or("tcp.problem", |(k, _)| *k);
+                                let r = bar_row(ui, note, *n as f32 / max as f32, &format!("{n} pkts"), theme::WARN);
+                                if r.on_hover_text(format!("Click to filter: {word}")).clicked() {
+                                    new_filter = Some(word.to_string());
+                                }
+                            }
+                        });
+                    });
+                }
+                ui.add_space(10.0);
+                card(ui, "Biggest conversations", |ui| {
+                    let max = st.streams.first().map_or(1, |s| s.1).max(1);
+                    for (sid, b) in &st.streams {
+                        let s = &self.streams.streams[*sid];
+                        let n = self.names_for(Some(s.server.0));
+                        let server = if n.is_empty() { s.server_label() } else { format!("{n} ({})", s.server_label()) };
+                        let kind = s.app.unwrap_or(s.proto_name()).to_ascii_uppercase();
+                        let label = format!("#{sid}  {kind}  {}  →  {server}", s.client_label());
+                        let r = bar_row(ui, &label, *b as f32 / max as f32, &human_bytes(*b), theme::proto_color(s.app.unwrap_or("tcp")));
+                        if r.on_hover_text("Click to open this conversation").clicked() {
+                            open = Some(*sid);
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(f) = new_filter {
+            self.set_filter(f);
+            self.tab = Tab::Packets;
+        }
+        if let Some(sid) = open {
+            self.open_stream(sid);
+        }
+    }
+
+    fn help_window(&mut self, ctx: &egui::Context) {
+        if !self.show_help {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && ctx.memory(|m| m.focused().is_none()) {
+            self.show_help = false;
+            return;
+        }
+        let screen = ctx.content_rect();
+        let size = vec2(780.0_f32.min(screen.width() - 40.0), 580.0_f32.min(screen.height() - 70.0));
+        let frame = egui::Frame::window(&ctx.global_style())
+            .fill(rgba(14, 15, 36, 248))
+            .stroke(egui::Stroke::new(1.0_f32, with_alpha(theme::ACCENT, 110)))
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(egui::Margin::same(0));
+        let mut close = false;
+        let mut apply: Option<String> = None;
+        let mut open_colors = false;
+        egui::Window::new("Help")
+            .title_bar(false)
+            .frame(frame)
+            .resizable(false)
+            .collapsible(false)
+            .fixed_size(size)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(screen.center())
+            .show(ctx, |ui| {
+                ui.set_width(size.x);
+                // Header
+                let (head, _) = ui.allocate_exact_size(vec2(size.x, 66.0), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(head, CornerRadius { nw: 16, ne: 16, sw: 0, se: 0 }, with_alpha(theme::ACCENT, 34));
+                p.line_segment([head.left_bottom(), head.right_bottom()], egui::Stroke::new(1.0_f32, with_alpha(theme::ACCENT, 70)));
+                let mut x = head.left() + 20.0;
+                if let Some(tex) = &self.logo {
+                    let r = Rect::from_center_size(pos2(x + 18.0, head.center().y), vec2(36.0, 36.0));
+                    egui::Image::new((tex.id(), r.size())).paint_at(ui, r);
+                    x += 48.0;
+                }
+                p.text(pos2(x, head.center().y - 9.0), Align2::LEFT_CENTER, "Help", FontId::proportional(21.0), theme::TEXT);
+                p.text(
+                    pos2(x, head.center().y + 12.0),
+                    Align2::LEFT_CENTER,
+                    format!("Packetarium {} · shortcuts, filters and tips", env!("CARGO_PKG_VERSION")),
+                    FontId::proportional(12.5),
+                    theme::WEAK,
+                );
+                let close_rect = Rect::from_center_size(pos2(head.right() - 30.0, head.center().y), vec2(32.0, 32.0));
+                if ui.put(close_rect, IconButton::new(Icon::Close, "")).on_hover_text("Close (Esc / F1)").clicked() {
+                    close = true;
+                }
+                // Tabs
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    for (tab, label) in [
+                        (HelpTab::Shortcuts, "Shortcuts"),
+                        (HelpTab::Filters, "Filters"),
+                        (HelpTab::Tips, "Tips"),
+                        (HelpTab::Settings, "Settings"),
+                    ] {
+                        if ui.selectable_label(self.help_tab == tab, RichText::new(label).size(15.0)).clicked() {
+                            self.help_tab = tab;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                egui::Frame::default().inner_margin(egui::Margin::symmetric(18, 8)).show(ui, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(size.y - 66.0 - 64.0 - 34.0).show(ui, |ui| match self.help_tab {
+                        HelpTab::Shortcuts => {
+                            ui.columns(2, |cols| {
+                                for (gi, (title, items)) in SHORTCUT_GROUPS.iter().enumerate() {
+                                    let col = &mut cols[if gi == 2 { 1 } else { 0 }];
+                                    card(col, title, |ui| {
+                                        for (keys, what) in items.iter() {
+                                            ui.horizontal(|ui| {
+                                                ui.allocate_ui_with_layout(vec2(112.0, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                                    key_combo(ui, keys);
+                                                });
+                                                ui.label(RichText::new(*what).color(theme::TEXT));
+                                            });
+                                        }
+                                    });
+                                    col.add_space(10.0);
+                                }
+                                card(&mut cols[1], "Mouse", |ui| {
+                                    for (gesture, what) in MOUSE_ACTIONS {
+                                        ui.label(RichText::new(*gesture).strong().color(theme::ACCENT2));
+                                        ui.label(RichText::new(*what).color(theme::WEAK));
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                            });
+                        }
+                        HelpTab::Filters => {
+                            ui.label(
+                                RichText::new(
+                                    "Both filter boxes use this syntax. Click an example to use it as the display filter. \
+                                     The capture filter handles addresses, ports, tcp / udp / icmp / arp / ipv6 and length.",
+                                )
+                                .color(theme::WEAK),
+                            );
+                            ui.add_space(8.0);
+                            for (title, items) in FILTER_GROUPS {
+                                card(ui, title, |ui| {
+                                    egui::Grid::new(("filters", *title)).num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
+                                        for (example, meaning, usable) in items.iter() {
+                                            let chip = egui::Button::new(RichText::new(*example).monospace().color(theme::JSON_STR))
+                                                .fill(rgba(255, 255, 255, 10))
+                                                .stroke(egui::Stroke::new(1.0_f32, rgba(255, 255, 255, 24)))
+                                                .corner_radius(CornerRadius::same(6));
+                                            let r = ui.add_enabled(true, chip);
+                                            if *usable {
+                                                if r.on_hover_text("Use as the display filter").clicked() {
+                                                    apply = Some(example.to_string());
+                                                }
+                                            } else if r.on_hover_text("Click to try (edit it in the filter box)").clicked() {
+                                                apply = Some(example.to_string());
+                                            }
+                                            ui.label(RichText::new(*meaning).color(theme::TEXT));
+                                            ui.end_row();
+                                        }
+                                    });
+                                });
+                                ui.add_space(10.0);
+                            }
+                        }
+                        HelpTab::Tips => {
+                            for (title, tip) in [
+                                ("Filter builder", "Click a filter box to open its builder: saved filters, conditions, quick picks and examples."),
+                                ("Host names", "Names are learned from DNS answers, TLS / QUIC server names and HTTP Host headers, so host == example.com works."),
+                                ("Messages", "Streams → Messages splits custom protocols and WebSocket / HTTP/2 traffic into messages and shows JSON, Protobuf, MessagePack and more as a tree."),
+                                ("HTTPS", "Encrypted traffic shows only its handshake, unless you load a key log under HTTPS keys ▾; then it's decrypted."),
+                                ("TCP health", "Retransmissions, resets and zero windows are marked in amber; filter them with tcp.problem."),
+                                ("Programs", "During a live capture each connection is matched to its program; see the Program column and the Overview."),
+                                ("Long captures", "Capture Options ▾ can keep only the newest packets in memory and save older ones to files."),
+                            ] {
+                                egui::Frame::default()
+                                    .fill(theme::CARD)
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(14, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(RichText::new(title).strong().color(theme::ACCENT2));
+                                        ui.label(RichText::new(tip).color(theme::TEXT));
+                                    });
+                                ui.add_space(8.0);
+                            }
+                        }
+                        HelpTab::Settings => {
+                            card(ui, "Startup", |ui| {
+                                if cfg!(windows) {
+                                    ui.checkbox(&mut self.ask_admin, "Ask for administrator rights when Packetarium starts")
+                                        .on_hover_text("Live capture usually needs them. If you decline the Windows prompt, the app runs without them.");
+                                } else {
+                                    ui.label(RichText::new("Live capture needs capture rights; see the README for your system.").color(theme::WEAK));
+                                }
+                            });
+                            ui.add_space(10.0);
+                            if cfg!(windows) {
+                                card(ui, "Capture files", |ui| {
+                                    ui.label(RichText::new("Open .pcap / .pcapng / .cap files with a double-click or Open with.").color(theme::WEAK));
+                                    if ui.button("Open capture files with Packetarium").on_hover_text("Only for your user").clicked() {
+                                        match assoc::register_file_types() {
+                                            Ok(m) => self.status = m,
+                                            Err(e) => self.error = Some(e),
+                                        }
+                                    }
+                                });
+                                ui.add_space(10.0);
+                            }
+                            card(ui, "Packet list", |ui| {
+                                ui.label(RichText::new("Columns and the time format are under Columns ▾ on the Packets tab.").color(theme::WEAK));
+                                if ui.button("Colouring rules…").clicked() {
+                                    open_colors = true;
+                                }
+                            });
+                            ui.add_space(10.0);
+                            card(ui, "Where settings are kept", |ui| {
+                                let dir = crate::saved::config_base().map(|b| b.join("Packetarium").display().to_string()).unwrap_or_else(|| "unknown".into());
+                                ui.label(RichText::new(dir).monospace().color(theme::TEXT));
+                                ui.label(RichText::new("settings.txt and filters.txt are plain text you can edit or copy.").small().color(theme::WEAK));
+                            });
+                        }
+                    });
+                });
+                // Footer
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    ui.label(RichText::new("Press F1 anytime to open this help.").small().color(theme::WEAK));
+                });
+                ui.add_space(8.0);
+            });
+        if close {
+            self.show_help = false;
+        }
+        if open_colors {
+            self.show_color_rules = true;
+            self.show_help = false;
+        }
+        if let Some(f) = apply {
+            self.set_filter(f);
+            self.tab = Tab::Packets;
+            self.show_help = false;
+        }
+    }
+
+    // ───────────────────────────── files ─────────────────────────────
+
+    fn open_file_dialog(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Open a capture file")
+            .add_filter("Packet captures", &["pcap", "pcapng", "cap"])
+            .add_filter("All files", &["*"])
+            .pick_file();
+        if let Some(p) = picked {
+            self.open_path(p.display().to_string());
+        }
+    }
+
+    fn export_visible(&mut self) {
+        self.export(ExportKind::Pcap);
+    }
+
+    fn export(&mut self, kind: ExportKind) {
+        let streams = kind == ExportKind::StreamsCsv;
+        if (streams && self.visible_streams.is_empty()) || (!streams && self.filtered.is_empty()) {
+            self.status = "Nothing to export: nothing is shown".into();
+            return;
+        }
+        let (title, label, ext, name) = match kind {
+            ExportKind::Pcap => ("Export the shown packets", "Packet capture", "pcap", "capture.pcap"),
+            ExportKind::PacketsCsv => ("Export the shown packets as CSV", "CSV", "csv", "packets.csv"),
+            ExportKind::PacketsJson => ("Export the shown packets as JSON", "JSON", "json", "packets.json"),
+            ExportKind::StreamsCsv => ("Export the shown streams as CSV", "CSV", "csv", "streams.csv"),
+        };
+        let Some(path) = rfd::FileDialog::new().set_title(title).add_filter(label, &[ext]).set_file_name(name).save_file() else {
+            return;
+        };
+        let first_ts = self.first_ts.unwrap_or(0.0);
+        let names = |ip: Option<IpAddr>| self.names_for(ip);
+        let (packets, filtered) = (&self.packets, &self.filtered);
+        let shown = || filtered.iter().map(move |&i| &packets[i]);
+        let res: std::io::Result<usize> = match kind {
+            ExportKind::Pcap => {
+                let linktype = packets[filtered[0]].linktype;
+                std::fs::File::create(&path).and_then(|f| export::write_pcap(std::io::BufWriter::new(f), linktype, shown()))
+            }
+            ExportKind::PacketsCsv => std::fs::write(&path, export::packets_csv(shown(), first_ts, &names)).map(|_| filtered.len()),
+            ExportKind::PacketsJson => std::fs::write(&path, export::packets_json(shown(), first_ts, &names)).map(|_| filtered.len()),
+            ExportKind::StreamsCsv => std::fs::write(
+                &path,
+                export::streams_csv(self.visible_streams.iter().map(|&s| (s, &self.streams.streams[s])), first_ts, &names),
+            )
+            .map(|_| self.visible_streams.len()),
+        };
+        match res {
+            Ok(n) => self.status = format!("Exported {n} {} to {}", if streams { "streams" } else { "packets" }, path.display()),
+            Err(e) => self.error = Some(format!("Export failed: {e}")),
+        }
+    }
+
+    /// Open a capture file (from the dialog, the recent list or a drop).
+    fn open_path(&mut self, path: String) {
+        self.source = SourceKind::File;
+        self.file_path = path;
+        self.start_capture();
+    }
+
+    /// Open a capture file dropped on the window; show a hint while dragging.
+    fn file_drops(&mut self, ctx: &egui::Context) {
+        let dropped: Option<String> = crate::dropfiles::take()
+            .first()
+            .map(|p| p.display().to_string())
+            .or_else(|| ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().display().to_string())));
+        if let Some(path) = dropped {
+            self.open_path(path);
+        }
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let screen = ctx.content_rect();
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop_hint")));
+            p.rect_filled(screen, CornerRadius::ZERO, rgba(6, 7, 19, 200));
+            p.rect_stroke(
+                screen.shrink(18.0),
+                CornerRadius::same(18),
+                egui::Stroke::new(2.0_f32, theme::ACCENT2),
+                egui::StrokeKind::Inside,
+            );
+            p.text(screen.center(), Align2::CENTER_CENTER, "Drop to open the capture file", FontId::proportional(24.0), theme::TEXT);
+        }
+    }
+
+    /// Colour of the first colouring rule that matches, if any.
+    fn row_color(&self, p: &ParsedPacket) -> Option<Color32> {
+        self.color_rules.iter().find(|r| r.compiled.as_ref().is_some_and(|f| f.matches(p, &self.names))).map(|r| r.color)
+    }
+
+    fn color_rules_window(&mut self, ctx: &egui::Context) {
+        if !self.show_color_rules {
+            return;
+        }
+        let mut open = true;
+        let mut remove = None;
+        let mut swap = None;
+        let mut add = false;
+        let mut reset = false;
+        let n = self.color_rules.len();
+        egui::Window::new("Colouring rules")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Packets matching a rule's display filter get its colour in the packet list. The first matching rule wins.",
+                    )
+                    .small()
+                    .color(theme::WEAK),
+                );
+                ui.add_space(6.0);
+                for (i, r) in self.color_rules.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        egui::color_picker::color_edit_button_srgba(ui, &mut r.color, egui::color_picker::Alpha::Opaque);
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut r.filter)
+                                .hint_text("display filter, e.g. host == 10.0.0.5")
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(320.0),
+                        );
+                        if edit.changed() {
+                            r.recompile();
+                        }
+                        if ui.add_enabled(i > 0, egui::Button::new("↑")).on_hover_text("Move up").clicked() {
+                            swap = Some((i, i - 1));
+                        }
+                        if ui.add_enabled(i + 1 < n, egui::Button::new("↓")).on_hover_text("Move down").clicked() {
+                            swap = Some((i, i + 1));
+                        }
+                        if ui.add(IconButton::new(Icon::Close, "")).on_hover_text("Remove this rule").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                    if let Some(e) = &r.error {
+                        ui.label(RichText::new(e.as_str()).small().color(theme::BAD));
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Add a rule").clicked() {
+                        add = true;
+                    }
+                    if ui.button("Reset to defaults").clicked() {
+                        reset = true;
+                    }
+                });
+            });
+        if let Some((a, b)) = swap {
+            self.color_rules.swap(a, b);
+        }
+        if let Some(i) = remove {
+            self.color_rules.remove(i);
+        }
+        if add {
+            self.color_rules.push(ColorRule::new(Color32::from_rgb(170, 140, 255), ""));
+        }
+        if reset {
+            self.color_rules = default_color_rules();
+        }
+        if !open {
+            self.show_color_rules = false;
+        }
+    }
+
+    fn save_stream_as(&mut self, sid: usize, kind: SaveKind) {
+        let first_ts = self.first_ts.unwrap_or(0.0);
+        self.ensure_decrypted(sid);
+        if matches!(kind, SaveKind::Messages | SaveKind::MessagesJson) {
+            self.ensure_msg_cache(sid);
+        }
+        let s = view_stream(&self.streams, &self.decrypted, sid);
+        let side = |client: bool| -> Vec<u8> {
+            s.chunks.iter().filter(|c| c.from_client == client).flat_map(|c| c.data.iter().copied()).collect()
+        };
+        let (name, label, ext, data): (String, &str, &str, Vec<u8>) = match kind {
+            SaveKind::Text => (format!("stream-{sid}.txt"), "Text", "txt", conversation_text(s, false, first_ts).into_bytes()),
+            SaveKind::Client => (format!("stream-{sid}-client.bin"), "Binary", "bin", side(true)),
+            SaveKind::Server => (format!("stream-{sid}-server.bin"), "Binary", "bin", side(false)),
+            SaveKind::Messages => {
+                let text = self.msg_cache.as_ref().filter(|c| c.sid == sid).map(messages_text).unwrap_or_default();
+                (format!("stream-{sid}-messages.txt"), "Text", "txt", text.into_bytes())
+            }
+            SaveKind::MessagesJson => {
+                let text = self
+                    .msg_cache
+                    .as_ref()
+                    .filter(|c| c.sid == sid)
+                    .map(|c| export::messages_json(&c.list, first_ts, inflate))
+                    .unwrap_or_default();
+                (format!("stream-{sid}-messages.json"), "JSON", "json", text.into_bytes())
+            }
+        };
+        let Some(path) = rfd::FileDialog::new().set_title("Save").set_file_name(name).add_filter(label, &[ext]).save_file() else {
+            return;
+        };
+        match std::fs::write(&path, data) {
+            Ok(()) => self.status = format!("Saved {}", path.display()),
+            Err(e) => self.error = Some(format!("Save failed: {e}")),
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        let (prev, next, filter_key) = ctx.input_mut(|i| {
+            (i.consume_key(Modifiers::SHIFT, Key::F3), i.consume_key(Modifiers::NONE, Key::F3), i.consume_key(Modifiers::COMMAND, Key::L))
+        });
+        if prev || next {
+            self.find.open = true;
+            self.find_go(if prev { -1 } else { 1 });
+        }
+        if filter_key {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique(DISPLAY_FILTER_ID)));
+            self.open_popup(FilterKind::Display);
+        }
+        let (help, find, toggle, open, export, t1, t2, t3) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::F1),
+                i.consume_key(Modifiers::COMMAND, Key::F),
+                i.consume_key(Modifiers::COMMAND, Key::E),
+                i.consume_key(Modifiers::COMMAND, Key::O),
+                i.consume_key(Modifiers::COMMAND, Key::S),
+                i.consume_key(Modifiers::COMMAND, Key::Num1),
+                i.consume_key(Modifiers::COMMAND, Key::Num2),
+                i.consume_key(Modifiers::COMMAND, Key::Num3),
+            )
+        });
+        if help {
+            self.show_help = !self.show_help;
+        }
+        if find {
+            self.find.open = true;
+            self.find.focus = true;
+            if self.tab == Tab::Overview {
+                self.tab = Tab::Packets;
+            }
+        }
+        if toggle {
+            if self.capture.is_some() {
+                self.stop_capture();
+            } else {
+                self.source = SourceKind::Device;
+                self.start_capture();
+            }
+        }
+        if open {
+            self.open_file_dialog();
+        }
+        if export {
+            self.export_visible();
+        }
+        if t1 {
+            self.tab = Tab::Packets;
+        }
+        if t2 {
+            self.tab = Tab::Streams;
+        }
+        if t3 {
+            self.tab = Tab::Overview;
+        }
+    }
+
+    /// Shown in the title bar next to the app name.
+    fn subtitle(&self) -> String {
+        match (&self.capture, self.source) {
+            (Some(_), SourceKind::Device) => self.devices.get(self.selected_device).map(|d| d.label()).unwrap_or_default(),
+            (_, SourceKind::File) if !self.packets.is_empty() => {
+                std::path::Path::new(&self.file_path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+            }
+            _ => String::new(),
+        }
+    }
+
+    // ───────────────────────────── UI: packets ─────────────────────────────
+
+    fn packets_view(&mut self, root: &mut egui::Ui) {
+        if self.packets.is_empty() && self.capture.is_none() {
+            self.welcome(root);
+            return;
+        }
+        egui::Panel::bottom("packet_detail").resizable(true).default_size(360.0).min_size(120.0).show(root, |ui| self.packet_detail(ui));
+        egui::CentralPanel::default().show(root, |ui| self.packet_table(ui));
+    }
+
+    fn packet_table(&mut self, ui: &mut egui::Ui) {
+        let mut clicked = None;
+        let mut double = None;
+        let mut new_filter: Option<String> = None;
+        let mut copy: Option<String> = None;
+        ui.push_id("packet_table", |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            // Shown columns in their fixed order; the program column only once programs are known.
+            let cols: Vec<Col> = Col::ALL
+                .into_iter()
+                .filter(|c| *c == Col::Info || self.columns.contains(c))
+                .filter(|c| *c != Col::Process || self.any_process)
+                .collect();
+            // Column that paints a coloured row's background (clipped columns can't paint past their cell).
+            let band_col = cols.iter().position(|c| !matches!(c, Col::Source | Col::Destination | Col::Process | Col::Info));
+            let mut table = TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .sense(egui::Sense::click())
+                .stick_to_bottom(self.autoscroll)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+            for c in &cols {
+                table = table.column(c.column(self.time_fmt));
+            }
+            if let Some(row) = self.scroll_packet_row.take() {
+                table = table.scroll_to_row(row, Some(egui::Align::Center));
+            }
+            table
+                .min_scrolled_height(0.0)
+                .header(22.0, |mut h| {
+                    for c in &cols {
+                        let title = if *c == Col::Time { self.time_fmt.header() } else { c.title() };
+                        h.col(|ui| {
+                            ui.label(RichText::new(title).strong().color(theme::ACCENT));
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(20.0, self.filtered.len(), |mut row| {
+                        let idx = self.filtered[row.index()];
+                        let p = &self.packets[idx];
+                        let selected = self.selected_packet == Some(idx);
+                        row.set_selected(selected);
+                        let prev_ts = row.index().checked_sub(1).map(|r| self.packets[self.filtered[r]].ts);
+                        // The selection colour wins over colouring rules.
+                        let tint = if selected { None } else { self.row_color(p) };
+                        for (ci, c) in cols.iter().enumerate() {
+                            row.col(|ui| {
+                                if let Some(t) = tint {
+                                    let half = 0.5 * ui.spacing().item_spacing;
+                                    let cell = ui.max_rect().expand2(half);
+                                    // One band across the whole row, painted from the first column that
+                                    // isn't clipped (so it can reach the other cells), else per cell.
+                                    let rect = match band_col {
+                                        Some(b) if b == ci => Some(Rect::from_x_y_ranges(ui.clip_rect().x_range(), cell.y_range())),
+                                        Some(_) => None,
+                                        None => Some(cell),
+                                    };
+                                    if let Some(rect) = rect {
+                                        ui.painter().rect_filled(rect, CornerRadius::ZERO, with_alpha(t, 46));
+                                    }
+                                }
+                                match c {
+                                    Col::No => {
+                                        ui.label(RichText::new((idx + 1).to_string()).color(theme::WEAK));
+                                    }
+                                    Col::Time => {
+                                        ui.label(match self.time_fmt {
+                                            TimeFmt::Relative => format!("{:.6}", self.rel_time(p.ts)),
+                                            TimeFmt::Delta => format!("{:.6}", prev_ts.map_or(0.0, |t| p.ts - t)),
+                                            TimeFmt::Clock => clock::time_of_day(p.ts),
+                                            TimeFmt::Date => clock::date_time(p.ts),
+                                            TimeFmt::Epoch => format!("{:.6}", p.ts),
+                                        });
+                                    }
+                                    Col::Source | Col::Destination => {
+                                        let (text, ip) =
+                                            if *c == Col::Source { (p.src_endpoint(), p.src_ip) } else { (p.dst_endpoint(), p.dst_ip) };
+                                        let r = ui.add(egui::Label::new(text).truncate());
+                                        let n = self.names_for(ip);
+                                        if !n.is_empty() {
+                                            r.on_hover_text(n);
+                                        }
+                                    }
+                                    Col::Protocol => {
+                                        let tp = p.top_proto();
+                                        ui.label(RichText::new(tp.to_ascii_uppercase()).color(theme::proto_color(tp)).strong());
+                                    }
+                                    Col::Length => {
+                                        ui.label(p.wire_len.to_string());
+                                    }
+                                    Col::Process => {
+                                        if let Some(n) = &p.process {
+                                            ui.add(egui::Label::new(RichText::new(n.to_string()).color(theme::ACCENT2)).truncate());
+                                        }
+                                    }
+                                    Col::Info => {
+                                        let col = if p.tcp_note.is_some() { theme::WARN } else { theme::TEXT };
+                                        ui.add(egui::Label::new(RichText::new(&p.info).color(col)).truncate());
+                                    }
+                                }
+                            });
+                        }
+                        let resp = row.response();
+                        if resp.clicked() {
+                            clicked = Some(idx);
+                        }
+                        if resp.double_clicked() {
+                            double = Some(idx);
+                        }
+                        resp.context_menu(|ui| {
+                            ui.label(RichText::new(format!("Packet #{}", idx + 1)).color(theme::WEAK));
+                            if let Some(ip) = p.src_ip {
+                                if ui.button(format!("Filter: host {ip}  (source)")).clicked() {
+                                    new_filter = Some(format!("host == {ip}"));
+                                    ui.close();
+                                }
+                            }
+                            if let Some(ip) = p.dst_ip {
+                                if ui.button(format!("Filter: host {ip}  (destination)")).clicked() {
+                                    new_filter = Some(format!("host == {ip}"));
+                                    ui.close();
+                                }
+                            }
+                            if let Some(sid) = p.stream_id {
+                                if ui.button(format!("Filter: this conversation (stream == {sid})")).clicked() {
+                                    new_filter = Some(format!("stream == {sid}"));
+                                    ui.close();
+                                }
+                            }
+                            if let Some(port) = p.dst_port {
+                                if ui.button(format!("Filter: port {port}")).clicked() {
+                                    new_filter = Some(format!("port == {port}"));
+                                    ui.close();
+                                }
+                            }
+                            if ui.button(format!("Filter: {}", p.top_proto())).clicked() {
+                                new_filter = Some(p.top_proto().to_string());
+                                ui.close();
+                            }
+                            if let Some(n) = &p.process {
+                                if ui.button(format!("Filter: program {n}")).clicked() {
+                                    new_filter = Some(format!("process == \"{n}\""));
+                                    ui.close();
+                                }
+                            }
+                            if let Some(ip) = p.src_ip {
+                                if ui.button(format!("Hide host {ip}")).clicked() {
+                                    new_filter = Some(format!("host != {ip}"));
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Copy summary").clicked() {
+                                copy = Some(format!("{} → {}  {}  {}", p.src_endpoint(), p.dst_endpoint(), p.top_proto(), p.info));
+                                ui.close();
+                            }
+                            let payload = p.payload();
+                            if !payload.is_empty() {
+                                if ui.button(format!("Copy payload as hex ({} bytes)", payload.len())).clicked() {
+                                    copy = Some(payload.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+                                    ui.close();
+                                }
+                                if ui.button("Copy payload as text").clicked() {
+                                    copy = Some(String::from_utf8_lossy(payload).into_owned());
+                                    ui.close();
+                                }
+                            }
+                            ui.menu_button("Copy address", |ui| {
+                                for ep in [p.src_endpoint(), p.dst_endpoint()] {
+                                    if ui.button(&ep).clicked() {
+                                        copy = Some(ep.clone());
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                    });
+                });
+        });
+        if let Some(i) = clicked {
+            self.selected_packet = Some(i);
+            self.autoscroll = false;
+        }
+        if let Some(i) = double {
+            if let Some(sid) = self.packets[i].stream_id {
+                self.open_stream(sid);
+            }
+        }
+        if let Some(f) = new_filter {
+            self.set_filter(f);
+        }
+        if let Some(c) = copy {
+            ui.ctx().copy_text(c);
+        }
+    }
+
+    fn open_stream(&mut self, sid: usize) {
+        self.select_stream(sid);
+        self.tab = Tab::Streams;
+    }
+
+    fn select_stream(&mut self, sid: usize) {
+        if self.selected_stream == Some(sid) {
+            return;
+        }
+        self.selected_stream = Some(sid);
+        self.selected_msg = None;
+        self.msg_search.clear();
+        // Known protocols read best decoded; everything else as messages.
+        if matches!(self.stream_tab, StreamTab::Decoded | StreamTab::Messages) {
+            let app = self.streams.streams.get(sid).and_then(|s| s.app);
+            self.stream_tab = if matches!(app, Some("http" | "dns" | "mdns" | "tls")) { StreamTab::Decoded } else { StreamTab::Messages };
+        }
+    }
+
+    fn ensure_packet_cache(&mut self, idx: usize) {
+        if self.packet_cache.as_ref().map_or(false, |c| c.idx == idx) {
+            return;
+        }
+        let p = &self.packets[idx];
+        let mut spans: Vec<Span> = Vec::new();
+        for (i, l) in p.layers.iter().filter(|l| l.range.is_some()).enumerate() {
+            if let Some(r) = &l.range {
+                spans.push(Span { range: r.clone(), color: theme::LAYER_COLORS[i % theme::LAYER_COLORS.len()], label: l.name.clone() });
+            }
+        }
+        let pr = p.payload.clone();
+        if !pr.is_empty() && !spans.iter().any(|s| s.range == pr) {
+            spans.push(Span { range: pr, color: theme::TEXT, label: "Payload".into() });
+        }
+        self.packet_cache =
+            Some(PacketCache { idx, text: decode::text_view(p.payload()), decoded: decode::decode_packet(p, inflate), spans });
+    }
+
+    fn packet_detail(&mut self, ui: &mut egui::Ui) {
+        let Some(idx) = self.selected_packet else {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Select a packet to preview its decoded data.").color(theme::WEAK));
+            });
+            return;
+        };
+        self.ensure_packet_cache(idx);
+        let mut go_stream = None;
+        let mut copy: Option<String> = None;
+        let p = &self.packets[idx];
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Packet #{}", idx + 1)).strong().size(15.0));
+            ui.label(RichText::new(format!("{} → {}", p.src_endpoint(), p.dst_endpoint())).color(theme::WEAK));
+            chip(ui, p.top_proto().to_ascii_uppercase(), theme::proto_color(p.top_proto()));
+            ui.separator();
+            ui.selectable_value(&mut self.packet_tab, PacketTab::Decoded, "Decoded");
+            ui.selectable_value(&mut self.packet_tab, PacketTab::Layers, "Layers");
+            ui.selectable_value(&mut self.packet_tab, PacketTab::Hex, "Hex");
+            ui.selectable_value(&mut self.packet_tab, PacketTab::Text, "Payload text");
+            ui.separator();
+            if let Some(sid) = p.stream_id {
+                if ui.add(IconButton::new(Icon::Swap, format!("Follow stream #{sid}"))).clicked() {
+                    go_stream = Some(sid);
+                }
+            }
+            if ui.button("Copy").on_hover_text("Copy the current view").clicked() {
+                let c = self.packet_cache.as_ref().expect("cache built above");
+                copy = Some(match self.packet_tab {
+                    PacketTab::Hex => decode::hexdump(&p.data, usize::MAX),
+                    PacketTab::Text => c.text.clone(),
+                    PacketTab::Decoded => sections_text(&c.decoded),
+                    PacketTab::Layers => layers_text(p),
+                });
+            }
+        });
+        ui.separator();
+        let cache = self.packet_cache.as_ref().expect("cache built above");
+        match self.packet_tab {
+            PacketTab::Hex => match self.find.hit.as_ref().filter(|(i, _)| *i == idx) {
+                Some((_, r)) => {
+                    let mut spans = cache.spans.clone();
+                    spans.push(Span { range: r.clone(), color: theme::WARN, label: "search match".into() });
+                    hexview::hex_view(ui, egui::Id::unique(("pkt_hex", idx)), &p.data, &spans);
+                }
+                None => hexview::hex_view(ui, egui::Id::unique(("pkt_hex", idx)), &p.data, &cache.spans),
+            },
+            tab => {
+                egui::ScrollArea::both().id_salt("packet_detail_scroll").auto_shrink([false, false]).show(ui, |ui| match tab {
+                    PacketTab::Layers => {
+                        for (i, l) in p.layers.iter().enumerate() {
+                            let color = cache.spans.iter().find(|s| s.label == l.name).map_or(theme::TEXT, |s| s.color);
+                            egui::CollapsingHeader::new(RichText::new(&l.name).strong().color(color))
+                                .id_salt(("layer", i))
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    egui::Grid::new(("layer_grid", i)).num_columns(2).striped(true).show(ui, |ui| {
+                                        for (k, v) in &l.fields {
+                                            ui.label(RichText::new(k).color(theme::WEAK));
+                                            ui.label(v);
+                                            ui.end_row();
+                                        }
+                                    });
+                                });
+                        }
+                    }
+                    PacketTab::Decoded => {
+                        if cache.decoded.is_empty() {
+                            if p.payload().is_empty() {
+                                ui.label(RichText::new("This packet has no payload.").color(theme::WEAK));
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "No decoder matched these {} bytes. The stream's Messages tab usually reads better.",
+                                        p.payload().len()
+                                    ))
+                                    .color(theme::WEAK),
+                                );
+                                mono(ui, &cache.text);
+                            }
+                        } else {
+                            show_sections(ui, &cache.decoded, "pkt", &mut self.json_as_text);
+                        }
+                    }
+                    _ => {
+                        if cache.text.is_empty() {
+                            ui.label(RichText::new("No payload.").color(theme::WEAK));
+                        } else {
+                            mono(ui, &cache.text);
+                        }
+                    }
+                });
+            }
+        }
+        if let Some(t) = copy {
+            ui.ctx().copy_text(t);
+            self.status = "Copied to clipboard".into();
+        }
+        if let Some(sid) = go_stream {
+            self.open_stream(sid);
+        }
+    }
+
+    // ───────────────────────────── UI: streams ─────────────────────────────
+
+    fn streams_view(&mut self, root: &mut egui::Ui) {
+        let height = root.ctx().content_rect().height() * 0.58;
+        egui::Panel::bottom("stream_detail").resizable(true).default_size(height).min_size(160.0).show(root, |ui| self.stream_detail(ui));
+        egui::CentralPanel::default().show(root, |ui| self.stream_table(ui));
+    }
+
+    fn stream_table(&mut self, ui: &mut egui::Ui) {
+        let mut clicked = None;
+        let mut new_filter: Option<String> = None;
+        ui.push_id("stream_table", |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            let mut table = TableBuilder::new(ui);
+            if let Some(row) = self.scroll_stream_row.take() {
+                table = table.scroll_to_row(row, Some(egui::Align::Center));
+            }
+            table
+                .striped(true)
+                .resizable(true)
+                .sense(egui::Sense::click())
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::initial(50.0).at_least(30.0))
+                .column(Column::initial(50.0).at_least(40.0))
+                .column(Column::initial(55.0).at_least(40.0))
+                .column(Column::initial(200.0).at_least(80.0).clip(true))
+                .column(Column::initial(200.0).at_least(80.0).clip(true))
+                .column(Column::initial(200.0).at_least(60.0).clip(true))
+                .column(Column::initial(110.0).at_least(40.0).clip(true))
+                .column(Column::initial(65.0).at_least(40.0))
+                .column(Column::initial(160.0).at_least(60.0))
+                .column(Column::initial(75.0).at_least(40.0))
+                .column(Column::remainder())
+                .min_scrolled_height(0.0)
+                .header(22.0, |mut h| {
+                    for t in [
+                        "#",
+                        "Proto",
+                        "App",
+                        "Client",
+                        "Server",
+                        "Server name",
+                        "Program",
+                        "Packets",
+                        "Bytes  C→S / S→C",
+                        "Duration",
+                        "State",
+                    ] {
+                        h.col(|ui| {
+                            ui.label(RichText::new(t).strong().color(theme::ACCENT));
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(20.0, self.visible_streams.len(), |mut row| {
+                        let sid = self.visible_streams[row.index()];
+                        let s = &self.streams.streams[sid];
+                        row.set_selected(self.selected_stream == Some(sid));
+                        row.col(|ui| {
+                            ui.label(RichText::new(sid.to_string()).color(theme::WEAK));
+                        });
+                        row.col(|ui| {
+                            ui.label(s.proto_name());
+                        });
+                        row.col(|ui| {
+                            let app = s.app.unwrap_or("");
+                            ui.label(RichText::new(app.to_ascii_uppercase()).color(theme::proto_color(app)).strong());
+                        });
+                        row.col(|ui| {
+                            ui.add(egui::Label::new(RichText::new(s.client_label()).color(theme::CLIENT)).truncate());
+                        });
+                        row.col(|ui| {
+                            ui.add(egui::Label::new(RichText::new(s.server_label()).color(theme::SERVER)).truncate());
+                        });
+                        row.col(|ui| {
+                            ui.add(egui::Label::new(self.names_for(Some(s.server.0))).truncate());
+                        });
+                        row.col(|ui| {
+                            if let Some(n) = &s.process {
+                                ui.add(egui::Label::new(RichText::new(n.to_string()).color(theme::ACCENT2)).truncate());
+                            }
+                        });
+                        row.col(|ui| {
+                            ui.label(s.packets.len().to_string());
+                        });
+                        row.col(|ui| {
+                            ui.label(format!("{} / {}", human_bytes(s.bytes_client), human_bytes(s.bytes_server)));
+                        });
+                        row.col(|ui| {
+                            ui.label(format!("{:.2}s", s.duration()));
+                        });
+                        row.col(|ui| {
+                            let st = s.state();
+                            ui.label(RichText::new(st).color(if st == "open" { theme::GOOD } else { theme::WEAK }));
+                            let problems = s.health.problems();
+                            if problems > 0 {
+                                ui.label(
+                                    RichText::new(format!("· {problems} issue{}", if problems == 1 { "" } else { "s" })).color(theme::WARN),
+                                )
+                                .on_hover_text("Retransmissions, resets, zero windows or missing data; see the stream details");
+                            }
+                        });
+                        let resp = row.response();
+                        if resp.clicked() {
+                            clicked = Some(sid);
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button(format!("Filter: this stream (stream == {sid})")).clicked() {
+                                new_filter = Some(format!("stream == {sid}"));
+                                ui.close();
+                            }
+                            if ui.button(format!("Filter: host {}", s.server.0)).clicked() {
+                                new_filter = Some(format!("host == {}", s.server.0));
+                                ui.close();
+                            }
+                            if ui.button(format!("Filter: port {}", s.server.1)).clicked() {
+                                new_filter = Some(format!("port == {}", s.server.1));
+                                ui.close();
+                            }
+                        });
+                    });
+                });
+        });
+        if let Some(s) = clicked {
+            self.select_stream(s);
+        }
+        if let Some(f) = new_filter {
+            self.set_filter(f);
+        }
+    }
+
+    // ───────────────────────────── HTTPS decryption ─────────────────────────────
+
+    fn invalidate_stream_views(&mut self) {
+        self.stream_cache = None;
+        self.msg_cache = None;
+        self.msg_detail = None;
+        self.hex_rows = None;
+    }
+
+    /// Start using a key log file (it may not exist yet; it's re-read when it changes).
+    fn load_keylog(&mut self, path: String) {
+        let generation = self.keylog.as_ref().map_or(0, |k| k.generation) + 1;
+        self.keylog = Some(KeyLogState { path, keys: tlsdec::KeyLog::default(), modified: None, generation, checked: Instant::now() });
+        self.reload_keylog();
+    }
+
+    fn reload_keylog(&mut self) {
+        let Some(k) = self.keylog.as_mut() else { return };
+        k.checked = Instant::now();
+        let modified = std::fs::metadata(&k.path).and_then(|m| m.modified()).ok();
+        if modified.is_some() && modified == k.modified {
+            return;
+        }
+        k.modified = modified;
+        k.keys = std::fs::read_to_string(&k.path).map(|t| tlsdec::KeyLog::parse(&t)).unwrap_or_default();
+        k.generation += 1;
+        self.decrypted.clear();
+        self.invalidate_stream_views();
+    }
+
+    /// Re-read the key log every couple of seconds if it changed (browsers append to it).
+    fn poll_keylog(&mut self) {
+        if self.keylog.as_ref().is_some_and(|k| k.checked.elapsed() > Duration::from_secs(2)) {
+            self.reload_keylog();
+        }
+    }
+
+    /// Point SSLKEYLOGFILE (for this user) at a file in our settings folder and load it.
+    fn setup_browser_keylog(&mut self) {
+        let Some(dir) = crate::saved::config_base().map(|b| b.join("Packetarium")) else {
+            self.error = Some("No settings folder found".into());
+            return;
+        };
+        let path = dir.join("sslkeys.log");
+        let _ = std::fs::create_dir_all(&dir);
+        if !path.exists() {
+            let _ = std::fs::write(&path, b"");
+        }
+        let p = path.display().to_string();
+        match assoc::set_user_env("SSLKEYLOGFILE", &p) {
+            Ok(()) => {
+                self.status =
+                    format!("Browsers started from now on log their HTTPS keys to {p}. Close all browser windows and open it again.");
+                self.load_keylog(p);
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// Decrypt a TLS stream with the key log (cached; redone when data or keys change).
+    fn ensure_decrypted(&mut self, sid: usize) {
+        let Some(k) = &self.keylog else { return };
+        let Some(s) = self.streams.streams.get(sid) else { return };
+        let first_client = s.chunks.iter().find(|c| c.from_client).map(|c| c.data.as_slice()).unwrap_or(&[]);
+        if s.app != Some("tls") && !decode::tls::looks_like_tls(first_client) {
+            return;
+        }
+        let key = (s.version, k.generation);
+        if let Some(d) = self.decrypted.get(&sid) {
+            if d.key == key || (self.capture.is_some() && d.at.elapsed() < Duration::from_millis(800)) {
+                return;
+            }
+        }
+        let side = |client: bool| -> Vec<u8> {
+            s.chunks.iter().filter(|c| c.from_client == client).flat_map(|c| c.data.iter().copied()).collect()
+        };
+        let result = tlsdec::decrypt(&side(true), &side(false), &k.keys).map(|d| {
+            let mut info = d.summary();
+            if let Some(p) = &d.problem {
+                info.push_str(&format!("\nStopped early: {p}"));
+            }
+            let tls13 = d.version == 0x0304;
+            let certs: Vec<_> = decode::tls::handshake_messages(&d.handshake[1])
+                .into_iter()
+                .filter(|m| m.0 == 11)
+                .flat_map(|m| decode::tls::certificates(m.1, tls13))
+                .collect();
+            if let Some(c) = certs.first() {
+                info.push_str(&format!("\n\nServer certificate\n{}", c.describe()));
+            }
+            (s.decrypted_copy(&d.data, k.generation), info)
+        });
+        self.decrypted.insert(sid, DecState { key, at: Instant::now(), result });
+    }
+
+    /// Per-direction traffic graph of a stream, rebuilt when it gains packets.
+    fn ensure_stream_spark(&mut self, sid: usize) {
+        let Some(s) = self.streams.streams.get(sid) else { return };
+        if self.stream_spark.as_ref().is_some_and(|(id, n, _, _)| *id == sid && *n == s.packets.len()) {
+            return;
+        }
+        let (c, sv) = overview::stream_series(&self.packets, s, 48);
+        self.stream_spark = Some((sid, s.packets.len(), c, sv));
+    }
+
+    // ───────────────────────────── find ─────────────────────────────
+
+    fn find_bar(&mut self, ui: &mut egui::Ui) {
+        let mut go: Option<isize> = None;
+        let mut close = false;
+        ui.horizontal(|ui| {
+            section_label(ui, "FIND");
+            let edit = egui::TextEdit::singleline(&mut self.find.text)
+                .id(egui::Id::unique(FIND_ID))
+                .hint_text(match self.find.mode {
+                    search::Mode::Text => "text to find in packet bytes and the Info column",
+                    search::Mode::Hex => "hex bytes, e.g. 16 03 01",
+                    search::Mode::Regex => "regular expression, e.g. token=[a-f0-9]+",
+                })
+                .font(egui::TextStyle::Monospace)
+                .desired_width((ui.available_width() * 0.4).clamp(200.0, 520.0));
+            let r = ui.add(edit);
+            if std::mem::take(&mut self.find.focus) {
+                r.request_focus();
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                go = Some(if ui.input(|i| i.modifiers.shift) { -1 } else { 1 });
+                r.request_focus();
+            }
+            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+            egui::ComboBox::from_id_salt("find_mode").selected_text(self.find.mode.label()).width(96.0).show_ui(ui, |ui| {
+                for m in [search::Mode::Text, search::Mode::Hex, search::Mode::Regex] {
+                    ui.selectable_value(&mut self.find.mode, m, m.label());
+                }
+            });
+            ui.add_enabled_ui(self.find.mode != search::Mode::Hex, |ui| {
+                ui.checkbox(&mut self.find.case_sensitive, "Match case");
+            });
+            if ui.add(IconButton::new(Icon::Left, "")).on_hover_text("Previous match (Shift+F3)").clicked() {
+                go = Some(-1);
+            }
+            if ui.add(IconButton::new(Icon::Right, "")).on_hover_text("Next match (F3, Enter)").clicked() {
+                go = Some(1);
+            }
+            self.refresh_find();
+            match (&self.find.error, self.find.results.len()) {
+                (Some(e), _) => {
+                    ui.label(RichText::new(e.as_str()).color(theme::BAD).small());
+                }
+                (None, 0) if !self.find.text.is_empty() => {
+                    ui.label(RichText::new("no matches").color(theme::WEAK));
+                }
+                (None, n) if n > 0 => {
+                    let what = if self.tab == Tab::Streams { "streams" } else { "packets" };
+                    let pos = self.find.current.map_or(String::new(), |c| format!("{} of ", c + 1));
+                    ui.label(RichText::new(format!("{pos}{n} {what}")).color(theme::TEXT));
+                }
+                _ => {}
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(IconButton::new(Icon::Close, "")).on_hover_text("Close (Esc)").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if let Some(d) = go {
+            self.find_go(d);
+        }
+        if close {
+            self.find.open = false;
+            self.find.hit = None;
+        }
+    }
+
+    /// Recompute the matches when the pattern, the tab or the data changed.
+    fn refresh_find(&mut self) {
+        let key = (
+            self.find.text.clone(),
+            self.find.mode,
+            self.find.case_sensitive,
+            self.tab,
+            self.filter_gen,
+            if self.tab == Tab::Streams { self.visible_streams.len() } else { self.filtered.len() },
+        );
+        if self.find.key.as_ref() == Some(&key) {
+            return;
+        }
+        // While capturing, don't rescan on every new packet: at most every second.
+        let only_grew =
+            self.find.key.as_ref().is_some_and(|k| k.0 == key.0 && k.1 == key.1 && k.2 == key.2 && k.3 == key.3 && k.4 == key.4);
+        if only_grew && self.capture.is_some() && self.find.key.as_ref().is_some_and(|k| key.5 < k.5 + 2000) {
+            return;
+        }
+        self.find.key = Some(key);
+        self.find.error = None;
+        self.find.results.clear();
+        self.find.current = None;
+        if self.find.text.is_empty() {
+            return;
+        }
+        let pattern = match self.find.mode {
+            search::Mode::Regex => regex::bytes::RegexBuilder::new(&self.find.text)
+                .case_insensitive(!self.find.case_sensitive)
+                .size_limit(1 << 22)
+                .build()
+                .map(|re| Pattern::Regex(Box::new(move |h: &[u8]| re.find(h).map(|m| m.start()..m.end()))))
+                .map_err(|e| e.to_string().lines().last().unwrap_or("invalid regex").to_string()),
+            m => Pattern::new(m, &self.find.text, self.find.case_sensitive),
+        };
+        let pattern = match pattern {
+            Ok(p) => p,
+            Err(e) => {
+                self.find.error = Some(e);
+                return;
+            }
+        };
+        self.find.results = if self.tab == Tab::Streams {
+            self.visible_streams.iter().copied().filter(|&sid| search::stream(&self.streams.streams[sid], &pattern).is_some()).collect()
+        } else {
+            self.filtered.iter().copied().filter(|&i| search::packet(&self.packets[i], &pattern).is_some()).collect()
+        };
+        // Keep the selection's position when it still matches.
+        let sel = if self.tab == Tab::Streams { self.selected_stream } else { self.selected_packet };
+        self.find.current = sel.and_then(|s| self.find.results.iter().position(|&r| r == s));
+    }
+
+    /// Move to the next (+1) or previous (-1) match and select it.
+    fn find_go(&mut self, delta: isize) {
+        if self.tab == Tab::Overview {
+            self.tab = Tab::Packets;
+        }
+        self.refresh_find();
+        let n = self.find.results.len();
+        if n == 0 {
+            return;
+        }
+        let cur = match self.find.current {
+            Some(c) => (c as isize + delta).rem_euclid(n as isize) as usize,
+            None if delta < 0 => n - 1,
+            None => 0,
+        };
+        self.find.current = Some(cur);
+        let target = self.find.results[cur];
+        if self.tab == Tab::Streams {
+            self.select_stream(target);
+            self.scroll_stream_row = self.visible_streams.iter().position(|&s| s == target);
+        } else {
+            self.selected_packet = Some(target);
+            self.autoscroll = false;
+            self.scroll_packet_row = self.filtered.binary_search(&target).ok();
+            // Show where it matched.
+            let pattern = match self.find.mode {
+                search::Mode::Regex => regex::bytes::RegexBuilder::new(&self.find.text)
+                    .case_insensitive(!self.find.case_sensitive)
+                    .build()
+                    .ok()
+                    .map(|re| Pattern::Regex(Box::new(move |h: &[u8]| re.find(h).map(|m| m.start()..m.end())))),
+                m => Pattern::new(m, &self.find.text, self.find.case_sensitive).ok(),
+            };
+            self.find.hit = None;
+            if let Some(PacketHit::Bytes(r)) = pattern.and_then(|pat| search::packet(&self.packets[target], &pat)) {
+                self.find.hit = Some((target, r));
+                self.packet_tab = PacketTab::Hex;
+            }
+        }
+    }
+
+    fn ensure_stream_cache(&mut self, ui: &egui::Ui, sid: usize, width: f32) {
+        let s = view_stream(&self.streams, &self.decrypted, sid);
+        let w = width as u32;
+        if let Some(c) = &self.stream_cache {
+            let same = c.sid == sid && c.tab == self.stream_tab && c.width == w && c.compact == self.compact_binary;
+            let fresh = c.version == s.version || (self.capture.is_some() && c.built_at.elapsed() < Duration::from_millis(500));
+            if same && fresh {
+                return;
+            }
+        }
+        let first_ts = self.first_ts.unwrap_or(s.first_ts);
+        let (galley, decoded) = match self.stream_tab {
+            StreamTab::Decoded => (None, decode::decode_stream(s, inflate)),
+            _ => {
+                let job = conversation_job(s, self.compact_binary, first_ts, width);
+                (Some(ui.ctx().fonts_mut(|f| f.layout_job(job))), Vec::new())
+            }
+        };
+        self.stream_cache = Some(StreamCache {
+            sid,
+            version: s.version,
+            tab: self.stream_tab,
+            width: w,
+            compact: self.compact_binary,
+            galley,
+            decoded,
+            built_at: Instant::now(),
+        });
+    }
+
+    fn ensure_hex_rows(&mut self, sid: usize) {
+        let s = view_stream(&self.streams, &self.decrypted, sid);
+        if self.hex_rows.as_ref().map_or(false, |h| h.sid == sid && h.version == s.version) {
+            return;
+        }
+        let (rows, base, dir_off) = hexview::stream_rows(&s.chunks);
+        self.hex_rows = Some(HexRows { sid, version: s.version, rows, base, dir_off });
+    }
+
+    fn stream_detail(&mut self, ui: &mut egui::Ui) {
+        let Some(sid) = self.selected_stream.filter(|&s| s < self.streams.streams.len()) else {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Select a stream to see the merged conversation.").color(theme::WEAK));
+            });
+            return;
+        };
+        let mut show_packets = false;
+        let mut copy = false;
+        let mut save: Option<SaveKind> = None;
+        let mut health_filter: Option<String> = None;
+        self.ensure_stream_spark(sid);
+        self.ensure_decrypted(sid);
+        {
+            let s = &self.streams.streams[sid];
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("Stream #{sid}")).strong().size(15.0));
+                chip(ui, s.proto_name(), theme::TEXT);
+                if let Some(app) = s.app {
+                    chip(ui, app.to_ascii_uppercase(), theme::proto_color(app));
+                }
+                ui.add(IconButton::label(Icon::Right, RichText::new(format!("client {}", s.client_label())).color(theme::CLIENT)));
+                ui.add(IconButton::label(Icon::Swap, "").icon_color(theme::WEAK));
+                ui.add(IconButton::label(Icon::Left, RichText::new(format!("server {}", s.server_label())).color(theme::SERVER)));
+                let n = self.names_for(Some(s.server.0));
+                if !n.is_empty() {
+                    ui.label(RichText::new(format!("({n})")).color(theme::WEAK));
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "· {} packets · {} sent · {} received",
+                        s.packets.len(),
+                        human_bytes(s.bytes_client),
+                        human_bytes(s.bytes_server)
+                    ))
+                    .color(theme::WEAK),
+                );
+                if s.pending_bytes() > 0 {
+                    chip(ui, format!("{} waiting for a missing segment", human_bytes(s.pending_bytes() as u64)), theme::WARN);
+                }
+                if let Some(n) = &s.process {
+                    chip(ui, format!("program: {n}"), theme::ACCENT2);
+                }
+                match self.decrypted.get(&sid).map(|d| &d.result) {
+                    Some(Ok((_, info))) => {
+                        chip(ui, "decrypted", theme::GOOD).on_hover_text(info.as_str());
+                    }
+                    Some(Err(e)) => {
+                        chip(ui, "not decrypted", theme::WARN).on_hover_text(e.as_str());
+                    }
+                    None if s.app == Some("tls") => {
+                        chip(ui, "encrypted", theme::WEAK).on_hover_text("Load a TLS key log (HTTPS keys ▾) to read this connection");
+                    }
+                    None => {}
+                }
+            });
+            stream_health_row(ui, sid, s, self.stream_spark.as_ref(), &mut health_filter);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.stream_tab, StreamTab::Messages, "Messages")
+                    .on_hover_text("The stream split into individual messages, with embedded JSON parsed");
+                ui.selectable_value(&mut self.stream_tab, StreamTab::Conversation, "Conversation");
+                ui.selectable_value(&mut self.stream_tab, StreamTab::Decoded, "Decoded").on_hover_text("HTTP, DNS and TLS decoding");
+                ui.selectable_value(&mut self.stream_tab, StreamTab::Hex, "Hex");
+                if self.stream_tab == StreamTab::Conversation {
+                    ui.separator();
+                    ui.checkbox(&mut self.compact_binary, "Collapse binary")
+                        .on_hover_text("Show runs of non-text bytes as ‹N bytes› so the readable parts stand out");
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("Save ▾", |ui| {
+                        if ui.button("Conversation as text…").clicked() {
+                            save = Some(SaveKind::Text);
+                            ui.close();
+                        }
+                        if ui.button("Client → server bytes…").clicked() {
+                            save = Some(SaveKind::Client);
+                            ui.close();
+                        }
+                        if ui.button("Server → client bytes…").clicked() {
+                            save = Some(SaveKind::Server);
+                            ui.close();
+                        }
+                        if ui.button("Message list…").clicked() {
+                            save = Some(SaveKind::Messages);
+                            ui.close();
+                        }
+                        if ui.button("Messages as JSON…").on_hover_text("Every message with its decoded JSON, text or hex").clicked() {
+                            save = Some(SaveKind::MessagesJson);
+                            ui.close();
+                        }
+                    });
+                    if ui.button("Copy").on_hover_text("Copy the whole conversation (or decoded view) as text").clicked() {
+                        copy = true;
+                    }
+                    if ui.button("Show packets").on_hover_text(format!("Set the display filter to stream == {sid}")).clicked() {
+                        show_packets = true;
+                    }
+                });
+            });
+        }
+        ui.separator();
+
+        if let Some(f) = health_filter {
+            self.set_filter(f);
+            self.tab = Tab::Packets;
+            return;
+        }
+        if show_packets {
+            self.set_filter(format!("stream == {sid}"));
+            self.tab = Tab::Packets;
+            return;
+        }
+        let first_ts = self.first_ts.unwrap_or(0.0);
+        if copy {
+            let s = view_stream(&self.streams, &self.decrypted, sid);
+            let text = match self.stream_tab {
+                StreamTab::Decoded => sections_text(&decode::decode_stream(s, inflate)),
+                StreamTab::Hex => conversation_text(s, true, first_ts),
+                StreamTab::Messages => self.msg_cache.as_ref().filter(|c| c.sid == sid).map(messages_text).unwrap_or_default(),
+                StreamTab::Conversation => conversation_text(s, false, first_ts),
+            };
+            ui.ctx().copy_text(text);
+            self.status = "Copied to clipboard".into();
+        }
+        if let Some(kind) = save {
+            self.save_stream_as(sid, kind);
+        }
+
+        match self.stream_tab {
+            StreamTab::Messages => self.messages_view(ui, sid),
+            StreamTab::Hex => {
+                self.ensure_hex_rows(sid);
+                let h = self.hex_rows.as_ref().expect("built above");
+                let s = view_stream(&self.streams, &self.decrypted, sid);
+                if s.chunks.is_empty() {
+                    ui.label(RichText::new("No payload in this stream yet.").color(theme::WEAK));
+                } else {
+                    let header = |ci: usize| chunk_header(s, &s.chunks[ci], first_ts).trim_end().to_string();
+                    hexview::stream_hex(ui, egui::Id::unique(("stream_hex", sid)), &s.chunks, &h.rows, &h.base, &h.dir_off, &header);
+                }
+            }
+            tab => {
+                let width = ui.available_width() - 16.0;
+                self.ensure_stream_cache(ui, sid, width);
+                let cache = self.stream_cache.as_ref().expect("built above");
+                let empty = view_stream(&self.streams, &self.decrypted, sid).chunks.is_empty();
+                egui::ScrollArea::vertical().id_salt(("stream_scroll", sid, tab == StreamTab::Decoded)).auto_shrink([false, false]).show(
+                    ui,
+                    |ui| {
+                        if tab == StreamTab::Decoded {
+                            if cache.decoded.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No HTTP, DNS or TLS here. Open the Messages tab: it splits custom protocols \
+                                         into messages and parses any embedded JSON.",
+                                    )
+                                    .color(theme::WEAK),
+                                );
+                            } else {
+                                show_sections(ui, &cache.decoded, "stream", &mut self.json_as_text);
+                            }
+                        } else if empty {
+                            ui.label(RichText::new("No payload in this stream yet (only handshakes / ACKs).").color(theme::WEAK));
+                        } else if let Some(g) = &cache.galley {
+                            ui.add(egui::Label::new(g.clone()).selectable(true));
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    // ───────────────────────────── UI: messages ─────────────────────────────
+
+    fn ensure_msg_cache(&mut self, sid: usize) {
+        let s = view_stream(&self.streams, &self.decrypted, sid);
+        if let Some(c) = &self.msg_cache {
+            if c.sid == sid && (c.version == s.version || (self.capture.is_some() && c.built_at.elapsed() < Duration::from_secs(1))) {
+                return;
+            }
+        }
+        let list = frames::split_stream(s, inflate, raw_inflater);
+        self.msg_cache = Some(MsgCache { sid, version: s.version, list, built_at: Instant::now() });
+        self.msg_filter_key = None;
+    }
+
+    fn ensure_msg_filtered(&mut self) {
+        let Some(c) = &self.msg_cache else { return };
+        let key = (self.msg_search.clone(), c.sid, c.version);
+        if self.msg_filter_key.as_ref() == Some(&key) {
+            return;
+        }
+        let q = self.msg_search.trim().to_lowercase();
+        let type_q: Option<u32> = q.trim_start_matches("type").trim().parse().ok();
+        self.msg_filtered = c
+            .list
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| q.is_empty() || type_q.map_or(false, |t| m.type_id == Some(t)) || m.preview.to_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect();
+        self.msg_filter_key = Some(key);
+    }
+
+    fn ensure_msg_detail(&mut self, mi: usize) {
+        let Some(c) = &self.msg_cache else { return };
+        let key = (c.sid, c.version, mi);
+        if self.msg_detail.as_ref().map_or(false, |d| d.key == key) {
+            return;
+        }
+        let Some(m) = c.list.messages.get(mi) else { return };
+        let buf = &c.list.buf(m.from_client).data;
+        let bytes = &buf[m.range.clone()];
+        let mut docs: Vec<(usize, Json)> =
+            m.json.iter().filter_map(|r| decode::json::parse(&buf[r.clone()]).map(|j| (r.start - m.range.start, j))).collect();
+        let mut format = None;
+        if docs.is_empty() && m.format.is_some() {
+            let skip = if m.header_len == 0 {
+                0
+            } else {
+                m.header_len
+                    + if m.type_id.is_some() {
+                        if m.header_len == 4 {
+                            4
+                        } else {
+                            2
+                        }
+                    } else {
+                        0
+                    }
+            };
+            if let Some((name, j)) = decode::formats::detect(bytes.get(skip..).unwrap_or(&[]), inflate) {
+                format = Some(name);
+                docs.push((skip, j));
+            }
+        }
+        let mut spans = Vec::new();
+        if m.header_len > 0 {
+            spans.push(Span { range: 0..m.header_len, color: theme::LAYER_COLORS[0], label: "length".into() });
+            if m.type_id.is_some() {
+                let w = if m.header_len == 4 { 4 } else { 2 };
+                spans.push(Span { range: m.header_len..m.header_len + w, color: theme::LAYER_COLORS[2], label: "type".into() });
+            }
+        }
+        for r in &m.json {
+            spans.push(Span { range: r.start - m.range.start..r.end - m.range.start, color: theme::LAYER_COLORS[3], label: "JSON".into() });
+        }
+        let text = decode::text_view(&bytes[..bytes.len().min(MESSAGE_TEXT_LIMIT)]);
+        let strings = frames::strings(bytes, 4, 2000);
+        let has_json = !docs.is_empty();
+        self.msg_detail = Some(MsgDetail { key, docs, format, pretty: None, text, strings, spans });
+        if !has_json && self.msg_tab == MsgTab::Json {
+            self.msg_tab = MsgTab::Strings;
+        }
+    }
+
+    fn messages_view(&mut self, ui: &mut egui::Ui, sid: usize) {
+        self.ensure_msg_cache(sid);
+        self.ensure_msg_filtered();
+        let first_ts = self.first_ts.unwrap_or(0.0);
+        let mut clicked: Option<(usize, bool)> = None;
+        let mut search_changed = false;
+        {
+            let cache = self.msg_cache.as_ref().expect("built above");
+            let list = &cache.list;
+            egui::Panel::left("msg_list").resizable(true).default_size((ui.available_width() * 0.5).max(320.0)).min_size(260.0).show(
+                ui,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{} messages", list.messages.len())).strong());
+                        if let Some(label) = &list.label {
+                            chip(ui, label.as_str(), theme::ACCENT2)
+                                .on_hover_text("Messages are unmasked, joined from fragments and decompressed");
+                        }
+                        for (who, f, col) in [("client", list.framing[0], theme::CLIENT), ("server", list.framing[1], theme::SERVER)] {
+                            if list.label.is_some() {
+                                break;
+                            }
+                            match f {
+                                Some(f) => {
+                                    chip(ui, format!("{who}: framed"), col).on_hover_text(f.describe());
+                                }
+                                None => {
+                                    chip(ui, format!("{who}: per packet"), theme::WEAK)
+                                        .on_hover_text("No length-prefix framing detected; each TCP chunk / datagram is one message");
+                                }
+                            }
+                        }
+                    });
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.msg_search)
+                            .hint_text("search text in previews, or a type number")
+                            .desired_width(f32::INFINITY),
+                    );
+                    search_changed = r.changed();
+                    ui.push_id("msg_table", |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        TableBuilder::new(ui)
+                            .striped(true)
+                            .resizable(true)
+                            .sense(egui::Sense::click())
+                            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                            .column(Column::initial(44.0).at_least(30.0))
+                            .column(Column::initial(20.0).at_least(16.0))
+                            .column(Column::initial(78.0).at_least(50.0))
+                            .column(Column::initial(62.0).at_least(40.0))
+                            .column(Column::initial(46.0).at_least(30.0))
+                            .column(Column::remainder().clip(true))
+                            .min_scrolled_height(0.0)
+                            .header(20.0, |mut h| {
+                                for t in ["#", "", "Time", "Size", "Type", "Preview"] {
+                                    h.col(|ui| {
+                                        ui.label(RichText::new(t).strong().color(theme::ACCENT));
+                                    });
+                                }
+                            })
+                            .body(|body| {
+                                body.rows(20.0, self.msg_filtered.len(), |mut row| {
+                                    let mi = self.msg_filtered[row.index()];
+                                    let m = &list.messages[mi];
+                                    let col = if m.from_client { theme::CLIENT } else { theme::SERVER };
+                                    row.set_selected(self.selected_msg == Some(mi));
+                                    row.col(|ui| {
+                                        ui.label(RichText::new((mi + 1).to_string()).color(theme::WEAK));
+                                    });
+                                    row.col(|ui| {
+                                        ui.add(IconButton::label(if m.from_client { Icon::Right } else { Icon::Left }, "").icon_color(col));
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(format!("{:.3}", m.ts - first_ts));
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(human_bytes(m.len() as u64));
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(RichText::new(m.type_id.map(|t| t.to_string()).unwrap_or_default()).color(theme::ACCENT));
+                                    });
+                                    row.col(|ui| {
+                                        let t =
+                                            RichText::new(&m.preview).color(if m.json.is_empty() { theme::TEXT } else { theme::JSON_STR });
+                                        ui.add(egui::Label::new(t).truncate());
+                                    });
+                                    if row.response().clicked() {
+                                        clicked = Some((mi, !m.json.is_empty()));
+                                    }
+                                });
+                            });
+                    });
+                },
+            );
+        }
+        if search_changed {
+            ui.ctx().request_repaint();
+        }
+        if let Some((mi, has_json)) = clicked {
+            self.selected_msg = Some(mi);
+            if has_json {
+                self.msg_tab = MsgTab::Json;
+            } else if self.msg_tab == MsgTab::Json {
+                self.msg_tab = MsgTab::Strings;
+            }
+        }
+        egui::CentralPanel::default().show(ui, |ui| self.message_detail(ui, first_ts));
+    }
+
+    fn message_detail(&mut self, ui: &mut egui::Ui, first_ts: f64) {
+        let Some(mi) = self.selected_msg else {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Select a message to see its JSON, strings, text and hex.").color(theme::WEAK));
+            });
+            return;
+        };
+        self.ensure_msg_detail(mi);
+        if self.json_as_text && self.msg_tab == MsgTab::Json {
+            if let Some(d) = self.msg_detail.as_mut().filter(|d| d.pretty.is_none()) {
+                d.pretty = Some(d.docs.iter().map(|(_, j)| j.pretty()).collect());
+            }
+        }
+        let (Some(cache), Some(detail)) = (self.msg_cache.as_ref(), self.msg_detail.as_ref()) else { return };
+        let Some(m) = cache.list.messages.get(mi) else { return };
+        let bytes = cache.list.bytes(m);
+        let mut copy: Option<String> = None;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("Message #{}", mi + 1)).strong().size(15.0));
+            if m.from_client {
+                chip(ui, "client → server", theme::CLIENT);
+            } else {
+                chip(ui, "server → client", theme::SERVER);
+            }
+            if let Some(t) = m.type_id {
+                chip(ui, format!("type {t} (0x{t:x})"), theme::ACCENT);
+            }
+            ui.label(RichText::new(format!("+{:.3}s · {}", m.ts - first_ts, human_bytes(m.len() as u64))).color(theme::WEAK));
+            if m.partial {
+                chip(ui, "partial", theme::WARN).on_hover_text("Not all of this message has been captured (yet)");
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.msg_tab, MsgTab::Json, format!("JSON ({})", detail.docs.len()));
+            ui.selectable_value(&mut self.msg_tab, MsgTab::Strings, format!("Strings ({})", detail.strings.len()));
+            ui.selectable_value(&mut self.msg_tab, MsgTab::Text, "Text");
+            ui.selectable_value(&mut self.msg_tab, MsgTab::Hex, "Hex");
+            if self.msg_tab == MsgTab::Json && !detail.docs.is_empty() {
+                ui.separator();
+                ui.selectable_value(&mut self.json_as_text, false, "Tree");
+                ui.selectable_value(&mut self.json_as_text, true, "Text");
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Copy").clicked() {
+                    copy = Some(match self.msg_tab {
+                        MsgTab::Json => match &detail.pretty {
+                            Some(p) => p.join("\n\n"),
+                            None => detail.docs.iter().map(|(_, j)| j.pretty()).collect::<Vec<_>>().join("\n\n"),
+                        },
+                        MsgTab::Strings => detail.strings.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>().join("\n"),
+                        MsgTab::Text => decode::text_view(bytes),
+                        MsgTab::Hex => decode::hexdump(bytes, usize::MAX),
+                    });
+                }
+            });
+        });
+        ui.separator();
+        match self.msg_tab {
+            MsgTab::Hex => hexview::hex_view(ui, egui::Id::unique(("msg_hex", cache.sid, mi)), bytes, &detail.spans),
+            tab => {
+                egui::ScrollArea::both().id_salt(("msg_scroll", tab as u8)).auto_shrink([false, false]).show(ui, |ui| match tab {
+                    MsgTab::Json => {
+                        if detail.docs.is_empty() {
+                            ui.label(RichText::new("No JSON found in this message.").color(theme::WEAK));
+                        }
+                        if let Some(f) = detail.format {
+                            ui.horizontal(|ui| {
+                                chip(ui, format!("decoded from {f}"), theme::ACCENT2);
+                                if f == "Protobuf" {
+                                    ui.label(
+                                        RichText::new("field numbers as keys; without the schema, types are guessed")
+                                            .small()
+                                            .color(theme::WEAK),
+                                    );
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                        for (k, (off, doc)) in detail.docs.iter().enumerate() {
+                            if detail.docs.len() > 1 {
+                                ui.label(RichText::new(format!("JSON document {} · at byte {off}", k + 1)).color(theme::WEAK));
+                            }
+                            if self.json_as_text {
+                                match detail.pretty.as_ref().and_then(|p| p.get(k)) {
+                                    Some(text) => mono(ui, text),
+                                    None => mono(ui, &doc.pretty()),
+                                }
+                            } else {
+                                json_tree(ui, egui::Id::unique(("msg_json", cache.sid, mi, k)), doc);
+                            }
+                            ui.add_space(8.0);
+                        }
+                    }
+                    MsgTab::Strings => {
+                        egui::Grid::new("msg_strings").num_columns(2).striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
+                            for (off, s) in &detail.strings {
+                                ui.label(RichText::new(format!("{off:>6}")).monospace().color(theme::WEAK));
+                                ui.add(egui::Label::new(RichText::new(s).monospace()).wrap());
+                                ui.end_row();
+                            }
+                        });
+                    }
+                    _ => mono(ui, &detail.text),
+                });
+            }
+        }
+        if let Some(c) = copy {
+            ui.ctx().copy_text(c);
+            self.status = "Copied to clipboard".into();
+        }
+    }
+}
+
+/// Small-caps label at the start of a toolbar row.
+/// One key drawn as a keycap.
+fn keycap(ui: &mut egui::Ui, key: &str) {
+    let galley = ui.ctx().fonts_mut(|f| f.layout_no_wrap(key.to_string(), FontId::monospace(12.5), theme::TEXT));
+    let size = vec2((galley.size().x + 14.0).max(24.0), 22.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect.translate(vec2(0.0, 2.0)), CornerRadius::same(5), rgba(0, 0, 0, 110));
+    p.rect(
+        rect,
+        CornerRadius::same(5),
+        rgba(255, 255, 255, 18),
+        egui::Stroke::new(1.0_f32, rgba(255, 255, 255, 56)),
+        egui::StrokeKind::Inside,
+    );
+    p.galley(rect.center() - galley.size() / 2.0, galley, theme::TEXT);
+}
+
+/// A key combination such as "Ctrl+Shift+F3" as keycaps.
+fn key_combo(ui: &mut egui::Ui, combo: &str) {
+    for (i, k) in combo.split('+').enumerate() {
+        if i > 0 {
+            ui.label(RichText::new("+").small().color(theme::WEAK));
+        }
+        keycap(ui, k);
+    }
+}
+
+fn section_label(ui: &mut egui::Ui, text: &str) {
+    ui.add_sized([64.0, 22.0], egui::Label::new(RichText::new(text).small().strong().color(theme::ACCENT)));
+}
+
+/// Heading inside the filter builder.
+fn section(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(text).small().strong().color(theme::ACCENT));
+}
+
+/// A rounded panel with a title.
+fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::default()
+        .fill(theme::CARD)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).strong().color(theme::TEXT));
+            ui.add_space(4.0);
+            add(ui)
+        })
+        .inner
+}
+
+fn stat_card(ui: &mut egui::Ui, title: &str, value: &str) {
+    egui::Frame::default().fill(theme::CARD).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(14, 10)).show(
+        ui,
+        |ui| {
+            ui.set_min_width(130.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).small().color(theme::WEAK));
+                ui.label(RichText::new(value).size(20.0).strong().color(theme::TEXT));
+            });
+        },
+    );
+}
+
+/// A clickable row with a proportional bar behind the label.
+/// Small line graph(s) of values over time, scaled to the largest series.
+/// A drop-down menu that stays open while its radio buttons and checkboxes are
+/// clicked (plain menus close on any click inside them).
+fn sticky_menu<R>(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut egui::Ui) -> R) {
+    let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    egui::containers::menu::MenuButton::new(label).config(config).ui(ui, add_contents);
+}
+
+fn sparkline(p: &egui::Painter, rect: Rect, series: &[(&[u64], Color32)]) {
+    let max = series.iter().flat_map(|(s, _)| s.iter().copied()).max().unwrap_or(0).max(1) as f32;
+    p.rect_filled(rect, CornerRadius::same(3), rgba(255, 255, 255, 8));
+    for (s, color) in series {
+        if s.len() < 2 {
+            continue;
+        }
+        let step = rect.width() / (s.len() - 1) as f32;
+        let pts: Vec<egui::Pos2> = s
+            .iter()
+            .enumerate()
+            .map(|(i, v)| pos2(rect.left() + i as f32 * step, rect.bottom() - 1.0 - (rect.height() - 2.0) * (*v as f32 / max)))
+            .collect();
+        p.add(egui::Shape::line(pts, egui::Stroke::new(1.4_f32, *color)));
+    }
+}
+
+/// TCP health chips and a traffic graph under a stream's header. Clicking a
+/// problem chip filters the packets showing it.
+fn stream_health_row(
+    ui: &mut egui::Ui,
+    sid: usize,
+    s: &Stream,
+    spark: Option<&(usize, usize, Vec<u64>, Vec<u64>)>,
+    filter: &mut Option<String>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if let Some((id, _, c, sv)) = spark.filter(|sp| sp.0 == sid) {
+            let _ = id;
+            let (rect, resp) = ui.allocate_exact_size(vec2(180.0, 22.0), Sense::hover());
+            sparkline(ui.painter(), rect, &[(c.as_slice(), theme::CLIENT), (sv.as_slice(), theme::SERVER)]);
+            let dur = s.duration().max(1e-6);
+            resp.on_hover_text(format!(
+                "Traffic over the stream's {:.2} s\nclient → server avg {}/s\nserver → client avg {}/s",
+                s.duration(),
+                human_bytes((s.bytes_client as f64 / dur) as u64),
+                human_bytes((s.bytes_server as f64 / dur) as u64)
+            ));
+        }
+        if s.proto != crate::packet::IPPROTO_TCP {
+            return;
+        }
+        let h = &s.health;
+        let ms = |v: f64| if v < 0.001 { format!("{:.0} µs", v * 1e6) } else { format!("{:.1} ms", v * 1000.0) };
+        if let Some(c) = h.connect_time {
+            chip(ui, format!("connect {}", ms(c)), theme::TEXT).on_hover_text("Time from SYN to SYN/ACK as seen by this capture");
+        }
+        if let Some(avg) = h.rtt_avg() {
+            chip(ui, format!("RTT {} (min {} · max {})", ms(avg), ms(h.rtt_min), ms(h.rtt_max)), theme::TEXT)
+                .on_hover_text(format!("Data → acknowledgment time, {} samples", h.rtt_samples));
+        }
+        let mut problem = |ui: &mut egui::Ui, n: u32, text: String, word: &str| {
+            if n > 0 && chip(ui, text, theme::WARN).on_hover_text(format!("Click to list these packets ({word})")).clicked() {
+                *filter = Some(format!("stream == {sid} && {word}"));
+            }
+        };
+        problem(
+            ui,
+            h.retransmissions,
+            format!("{} retransmissions ({})", h.retransmissions, human_bytes(h.retransmitted_bytes)),
+            "retransmission",
+        );
+        problem(ui, h.out_of_order, format!("{} out of order", h.out_of_order), "out_of_order");
+        problem(ui, h.duplicate_acks, format!("{} duplicate ACKs", h.duplicate_acks), "duplicate_ack");
+        problem(ui, h.zero_windows, format!("{} zero windows", h.zero_windows), "zero_window");
+        problem(ui, h.resets, format!("{} resets", h.resets), "reset");
+        if h.missing_bytes > 0 {
+            chip(ui, format!("{} not captured", human_bytes(h.missing_bytes)), theme::WARN)
+                .on_hover_text("Bytes the capture missed (holes in the reassembled data)");
+        }
+        if h.problems() == 0 && h.missing_bytes == 0 {
+            chip(ui, "no TCP problems", theme::GOOD);
+        }
+    });
+}
+
+fn bar_row(ui: &mut egui::Ui, label: &str, frac: f32, value: &str, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(5), rgba(255, 255, 255, 12));
+    }
+    let bar = Rect::from_min_size(rect.min + vec2(0.0, 3.0), vec2((rect.width() * frac.clamp(0.0, 1.0)).max(2.0), rect.height() - 6.0));
+    p.rect_filled(bar, CornerRadius::same(4), with_alpha(color, 70));
+    p.text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.0), theme::TEXT);
+    p.text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, value, FontId::monospace(12.0), theme::WEAK);
+    resp
+}
+
+/// Column chart of bytes over time.
+fn timeline(ui: &mut egui::Ui, st: &Stats, first_ts: f64) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 120.0), Sense::hover());
+    let p = ui.painter();
+    let max = st.timeline.iter().copied().max().unwrap_or(1).max(1);
+    let n = st.timeline.len().max(1);
+    let base = rect.bottom() - 16.0;
+    let bw = rect.width() / n as f32;
+    let hovered = resp.hover_pos().map(|pos| (((pos.x - rect.left()) / bw) as usize).min(n - 1));
+    for (i, &b) in st.timeline.iter().enumerate() {
+        let h = (base - rect.top() - 16.0) * (b as f32 / max as f32);
+        let x = rect.left() + i as f32 * bw;
+        let bar = Rect::from_min_max(pos2(x + 1.0, base - h), pos2(x + bw - 1.0, base));
+        let col = if hovered == Some(i) { theme::ACCENT2 } else { with_alpha(theme::ACCENT, 170) };
+        p.rect_filled(bar, CornerRadius::same(2), col);
+    }
+    p.line_segment([pos2(rect.left(), base), pos2(rect.right(), base)], egui::Stroke::new(1.0_f32, rgba(150, 130, 255, 60)));
+    let t0 = st.first_ts - first_ts;
+    let t1 = st.last_ts - first_ts;
+    let small = FontId::proportional(11.0);
+    p.text(rect.left_bottom(), Align2::LEFT_BOTTOM, format!("+{t0:.1}s"), small.clone(), theme::WEAK);
+    p.text(rect.right_bottom(), Align2::RIGHT_BOTTOM, format!("+{t1:.1}s"), small.clone(), theme::WEAK);
+    let peak = human_bytes((max as f64 / st.bin_secs.max(1e-6)) as u64);
+    p.text(rect.left_top(), Align2::LEFT_TOP, format!("peak {peak}/s"), small, theme::WEAK);
+    if let Some(i) = hovered {
+        let from = t0 + i as f64 * st.bin_secs;
+        let rate = human_bytes((st.timeline[i] as f64 / st.bin_secs.max(1e-6)) as u64);
+        resp.on_hover_text(format!("+{from:.1}s … +{:.1}s\n{} · {rate}/s", from + st.bin_secs, human_bytes(st.timeline[i])));
+    }
+}
+
+fn step(ui: &mut egui::Ui, n: &str, title: &str, desc: &str) {
+    ui.horizontal(|ui| {
+        chip(ui, n, theme::ACCENT2);
+        ui.label(RichText::new(title).strong());
+        ui.label(RichText::new(desc).color(theme::WEAK));
+    });
+}
+
+fn short(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max).collect::<String>())
+    }
+}
+
+fn format_duration(secs: f64) -> String {
+    let s = secs.max(0.0);
+    if s < 60.0 {
+        format!("{s:.1}s")
+    } else if s < 3600.0 {
+        format!("{}m {:02}s", (s / 60.0) as u64, (s % 60.0) as u64)
+    } else {
+        format!("{}h {:02}m", (s / 3600.0) as u64, ((s % 3600.0) / 60.0) as u64)
+    }
+}
+
+/// First interface with a real IPv4 address (skips loopback and unconnected
+/// adapters), or simply the first one.
+fn default_device(devs: &[DeviceInfo]) -> usize {
+    let usable =
+        |a: &String| a.parse::<std::net::Ipv4Addr>().map_or(false, |ip| !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified());
+    devs.iter().position(|d| d.addrs.iter().any(usable)).unwrap_or(0)
+}
+
+fn mark_visible(visible: &mut Vec<bool>, list: &mut Vec<usize>, sid: usize) {
+    if sid >= visible.len() {
+        visible.resize(sid + 1, false);
+    }
+    if !visible[sid] {
+        visible[sid] = true;
+        if let Err(pos) = list.binary_search(&sid) {
+            list.insert(pos, sid);
+        }
+    }
+}
+
+fn mono(ui: &mut egui::Ui, s: &str) {
+    if s.len() > BIG_TEXT {
+        // Big text: draw only the visible lines (a text box would lay out all of it every frame).
+        text_lines(ui, s);
+        return;
+    }
+    let mut text = s;
+    ui.add(egui::TextEdit::multiline(&mut text).code_editor().desired_width(f32::INFINITY).desired_rows(1));
+}
+
+fn show_sections(ui: &mut egui::Ui, sections: &[Section], salt: &str, as_text: &mut bool) {
+    if sections.iter().any(|s| s.json.is_some()) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("JSON view").color(theme::WEAK));
+            ui.selectable_value(as_text, false, "Tree");
+            ui.selectable_value(as_text, true, "Text");
+        });
+    }
+    for (i, s) in sections.iter().enumerate() {
+        egui::CollapsingHeader::new(RichText::new(&s.title).strong()).id_salt((salt, i, &s.title)).default_open(true).show(
+            ui,
+            |ui| match (&s.json, *as_text) {
+                (Some(j), false) => {
+                    if !s.head.is_empty() {
+                        mono(ui, &s.head);
+                    }
+                    json_tree(ui, egui::Id::unique((salt, "json", i)), j);
+                }
+                _ => mono(ui, &s.body),
+            },
+        );
+    }
+}
+
+fn sections_text(sections: &[Section]) -> String {
+    sections.iter().map(|s| format!("=== {} ===\n{}\n", s.title, s.body)).collect::<Vec<_>>().join("\n")
+}
+
+fn messages_text(c: &MsgCache) -> String {
+    let mut out = String::new();
+    for (i, m) in c.list.messages.iter().enumerate() {
+        out.push_str(&format!(
+            "#{} {} {} bytes{}  {}\n",
+            i + 1,
+            if m.from_client { "C→S" } else { "S→C" },
+            m.len(),
+            m.type_id.map(|t| format!(" type={t}")).unwrap_or_default(),
+            m.preview
+        ));
+    }
+    out
+}
+
+fn layers_text(p: &ParsedPacket) -> String {
+    let mut s = String::new();
+    for l in &p.layers {
+        s.push_str(&l.name);
+        s.push('\n');
+        for (k, v) in &l.fields {
+            s.push_str(&format!("    {k}: {v}\n"));
+        }
+    }
+    s
+}
+
+fn chunk_header(s: &Stream, c: &Chunk, first_ts: f64) -> String {
+    let (from, to) = if c.from_client { (s.client_label(), s.server_label()) } else { (s.server_label(), s.client_label()) };
+    format!(
+        "── {} {from} → {to} · +{:.6}s · {} ──\n",
+        if c.from_client { "client" } else { "server" },
+        c.ts - first_ts,
+        human_bytes(c.data.len() as u64)
+    )
+}
+
+/// The coloured, merged conversation as a single layout job.
+fn conversation_job(s: &Stream, compact: bool, first_ts: f64, width: f32) -> LayoutJob {
+    let font = FontId::monospace(12.5);
+    let fmt = |c: Color32| TextFormat::simple(font.clone(), c);
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = width.max(100.0);
+    job.wrap.break_anywhere = true;
+    let mut budget = CONVERSATION_DISPLAY_LIMIT;
+    for c in &s.chunks {
+        if c.gap_before > 0 {
+            job.append(&format!("[… {} not captured …]\n", human_bytes(c.gap_before)), 0.0, fmt(theme::WARN));
+        }
+        let color = if c.from_client { theme::CLIENT } else { theme::SERVER };
+        job.append(&chunk_header(s, c, first_ts), 0.0, fmt(with_alpha(color, 150)));
+        let take = c.data.len().min(budget);
+        let data = &c.data[..take];
+        if compact {
+            for (binary, text) in decode::text_segments(data, 4) {
+                job.append(&text, 0.0, fmt(if binary { with_alpha(theme::WEAK, 140) } else { color }));
+            }
+        } else {
+            job.append(&decode::text_view(data), 0.0, fmt(color));
+        }
+        job.append("\n", 0.0, fmt(color));
+        budget -= take;
+        if budget == 0 {
+            job.append("\n[display truncated — use Copy or Save to get the whole stream]\n", 0.0, fmt(theme::WEAK));
+            break;
+        }
+    }
+    job
+}
+
+fn conversation_text(s: &Stream, hex: bool, first_ts: f64) -> String {
+    let mut out = String::new();
+    for c in &s.chunks {
+        if c.gap_before > 0 {
+            out.push_str(&format!("[… {} bytes not captured …]\n", c.gap_before));
+        }
+        out.push_str(&chunk_header(s, c, first_ts));
+        let body = if hex { decode::hexdump(&c.data, usize::MAX) } else { decode::text_view(&c.data) };
+        out.push_str(&body);
+        if !body.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+impl eframe::App for PacketariumApp {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
+        // The window can open behind others (e.g. after the admin prompt), so
+        // ask for focus during the first frames, while it becomes visible.
+        if self.focus_frames > 0 {
+            self.focus_frames -= 1;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if self.close_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        theme::paint_background(ctx);
+        if !matches!(self.driver, DriverSetup::Ready) {
+            // Until the capture driver is installed only the setup screen is shown.
+            self.poll_driver(ctx);
+            titlebar::show(root, self.logo.as_ref(), "", false, &mut self.show_help);
+            self.driver_setup(root);
+            self.help_window(ctx);
+            titlebar::edges(ctx);
+            return;
+        }
+        self.shortcuts(ctx);
+        self.poll_capture();
+        self.poll_resolver();
+        self.poll_bpf_check();
+        self.request_bpf_check();
+        self.maybe_apply_live_filter(ctx);
+        self.poll_keylog();
+        if self.capture.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.pending_resolves > 0 || self.bpf_pending.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+
+        let subtitle = self.subtitle();
+        titlebar::show(root, self.logo.as_ref(), &subtitle, self.capture.is_some(), &mut self.show_help);
+        self.toolbar(root);
+        self.status_bar(root);
+        match self.tab {
+            Tab::Packets => self.packets_view(root),
+            Tab::Streams => self.streams_view(root),
+            Tab::Overview => self.overview_view(root),
+        }
+        self.filter_popup(ctx);
+        self.help_window(ctx);
+        self.color_rules_window(ctx);
+        self.file_drops(ctx);
+        titlebar::edges(ctx);
+        let closing = self.close_requested || ctx.input(|i| i.viewport().close_requested());
+        self.persist_settings(ctx, closing);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.024, 0.027, 0.07, 1.0]
+    }
+}

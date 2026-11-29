@@ -1,0 +1,38 @@
+name: Bug report
+description: Something doesn't work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead? Screenshots help.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start a capture on …
+        2. Open the Streams tab …
+  - type: input
+    id: version
+    attributes:
+      label: Packetarium version
+      description: Shown at the top of Help (F1).
+      placeholder: 0.0.1
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [Windows 11, Windows 10, Linux, macOS, Other]
+    validations:
+      required: true
+  - type: textarea
+    id: capture
+    attributes:
+      label: Capture file (optional)
+      description: If a specific capture shows the problem, attach a small .pcap. Make sure it contains nothing private.

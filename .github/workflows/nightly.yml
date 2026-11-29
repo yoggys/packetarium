@@ -1,0 +1,100 @@
+# Every push to main refreshes the "nightly" pre-release with fresh builds,
+# so new features can be tried before the next version.
+name: Nightly
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Packet-capture SDK (for linking)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://npcap.com/dist/npcap-sdk-1.15.zip -OutFile npcap-sdk.zip -UseBasicParsing
+          Expand-Archive npcap-sdk.zip -DestinationPath npcap-sdk
+          "NPCAP_SDK=$PWD\npcap-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build
+        run: cargo build --release
+      - run: Copy-Item target/release/packetarium.exe packetarium-nightly-windows-x64.exe
+        shell: pwsh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: packetarium-nightly-windows-x64.exe
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y libpcap-dev libgtk-3-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        run: |
+          mkdir packetarium-nightly-linux-x86_64
+          cp target/release/packetarium README.md LICENSE packetarium-nightly-linux-x86_64/
+          tar czf packetarium-nightly-linux-x86_64.tar.gz packetarium-nightly-linux-x86_64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: packetarium-nightly-linux-x86_64.tar.gz
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        run: |
+          mkdir packetarium-nightly-macos-arm64
+          cp target/release/packetarium README.md LICENSE packetarium-nightly-macos-arm64/
+          tar czf packetarium-nightly-macos-arm64.tar.gz packetarium-nightly-macos-arm64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: packetarium-nightly-macos-arm64.tar.gz
+
+  publish:
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Move the nightly tag to this commit
+        run: |
+          git tag -f nightly
+          git push -f origin nightly
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: nightly
+          name: Nightly build
+          prerelease: true
+          make_latest: false
+          body: |
+            Automatic build of the latest `main` (${{ github.sha }}). It may be unstable; for everyday use pick the latest version release.
+          files: |
+            packetarium-nightly-windows-x64.exe
+            packetarium-nightly-linux-x86_64.tar.gz
+            packetarium-nightly-macos-arm64.tar.gz

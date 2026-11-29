@@ -1,0 +1,48 @@
+# cargo-deny configuration (see .github/workflows/audit.yml).
+# Run locally with: cargo install cargo-deny && cargo deny check
+
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "warn"
+# Only flag unmaintained crates we depend on directly; deep dependencies are
+# up to the libraries that pull them in.
+unmaintained = "workspace"
+ignore = [
+    # quick-xml 0.30, pulled in by the Linux accessibility bridge (accesskit ->
+    # atspi -> zbus_xml). It only parses D-Bus introspection XML from the local
+    # session bus, never network or capture data. Goes away with the egui upgrade.
+    { id = "RUSTSEC-2026-0194", reason = "local D-Bus introspection XML only; fixed by the egui upgrade" },
+    { id = "RUSTSEC-2026-0195", reason = "local D-Bus introspection XML only; fixed by the egui upgrade" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# Licences compatible with distributing Packetarium under MIT.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    # Fonts bundled by the UI library.
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,0 +1,50 @@
+# Submits each new release to winget (Windows Package Manager), so people can
+# `winget install YoggieS.Packetarium`.
+#
+# One-time setup:
+#   1. Make the first submission by hand (wingetcreate new <url of the .exe>),
+#      using the identifier YoggieS.Packetarium.
+#   2. Fork https://github.com/microsoft/winget-pkgs to your account.
+#   3. Create a classic personal access token with the public_repo scope and
+#      save it as the repository secret WINGET_TOKEN.
+name: Publish to winget
+
+on:
+  # Called by the Release workflow once all downloads are uploaded.
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      WINGET_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to submit, e.g. v0.0.2
+        required: true
+
+jobs:
+  winget:
+    runs-on: windows-latest
+    steps:
+      - name: Check the token
+        id: token
+        shell: bash
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if [ -z "$WINGET_TOKEN" ]; then
+            echo "::notice::WINGET_TOKEN is not set, skipping the winget submission."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.token.outputs.ok == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: YoggieS.Packetarium
+          installers-regex: '-windows-x64\.exe$'
+          release-tag: ${{ inputs.tag }}
+          token: ${{ secrets.WINGET_TOKEN }}

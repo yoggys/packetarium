@@ -1,0 +1,30 @@
+# Checks dependencies for security advisories, licences and sources (deny.toml).
+# Runs on dependency changes and weekly, since new advisories appear over time.
+name: Audit
+
+on:
+  push:
+    paths: ["Cargo.toml", "Cargo.lock", "deny.toml", ".github/workflows/audit.yml"]
+  pull_request:
+    paths: ["Cargo.toml", "Cargo.lock", "deny.toml"]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-latest
+    strategy:
+      # Run both checks even if one fails.
+      fail-fast: false
+      matrix:
+        checks:
+          - advisories
+          - bans licenses sources
+    # A new advisory shouldn't block unrelated work; it's reported, not fatal.
+    continue-on-error: ${{ matrix.checks == 'advisories' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check ${{ matrix.checks }}
