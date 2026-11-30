@@ -649,6 +649,9 @@ pub struct PacketariumApp {
     close_requested: bool,
     /// Frames left in which to bring the window to the front after start.
     focus_frames: u8,
+    /// Last check for low system memory, and the last time it dropped packets.
+    mem_checked: Instant,
+    mem_trimmed: Option<Instant>,
     /// Last settings written to disk, and when the current ones started to differ.
     saved_settings: Settings,
     settings_changed: Option<Instant>,
@@ -764,6 +767,8 @@ impl PacketariumApp {
             ask_admin: true,
             close_requested: false,
             focus_frames: 3,
+            mem_checked: Instant::now(),
+            mem_trimmed: None,
             saved_settings: Settings::default(),
             settings_changed: None,
             driver: if driver::available() { DriverSetup::Ready } else { DriverSetup::Missing },
@@ -1191,6 +1196,7 @@ impl PacketariumApp {
             }
         }
         let mut done = disconnected;
+        let got_packets = !events.is_empty();
         for ev in events {
             match ev {
                 CaptureEvent::Packet(p) => self.ingest(p),
@@ -1204,9 +1210,27 @@ impl PacketariumApp {
                 }
             }
         }
+        if got_packets {
+            self.check_memory();
+        }
         if done {
             self.capture = None;
             self.finish_streams();
+        }
+    }
+
+    /// While packets keep coming in, drop the oldest half when the computer is
+    /// running low on memory, whatever the "Keep in memory" limit says.
+    fn check_memory(&mut self) {
+        if self.mem_checked.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.mem_checked = Instant::now();
+        // Give the freed memory time to show up before dropping more.
+        let cooling = self.mem_trimmed.is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+        if !cooling && self.packets.len() >= 20_000 && crate::memory::low() {
+            self.mem_trimmed = Some(Instant::now());
+            self.trim_oldest("Low on memory");
         }
     }
 
@@ -1256,22 +1280,22 @@ impl PacketariumApp {
         }
         self.packets.push(p);
         if self.max_packets > 0 && self.packets.len() as u64 >= self.max_packets.max(1000) {
-            self.trim_oldest();
+            self.trim_oldest("Memory limit");
         }
     }
 
-    /// Memory limit reached: drop (or save) the oldest half and rebuild
+    /// Memory limit reached or memory low: drop (or save) the oldest half and rebuild
     /// conversations and the view from the newer half.
-    fn trim_oldest(&mut self) {
+    fn trim_oldest(&mut self, reason: &str) {
         let half = self.packets.len() / 2;
         let old: Vec<ParsedPacket> = self.packets.drain(..half).collect();
         let newer = std::mem::take(&mut self.packets);
-        let mut note = format!("Memory limit: dropped the oldest {half} packets");
+        let mut note = format!("{reason}: dropped the oldest {half} packets");
         if let (Some(dir), Some(first)) = (self.autosave_dir.clone(), old.first()) {
             let path = std::path::Path::new(&dir).join(format!("packetarium-{}.pcap", clock::file_stamp(first.ts)));
             let res = std::fs::File::create(&path).and_then(|f| export::write_pcap(std::io::BufWriter::new(f), first.linktype, old.iter()));
             match res {
-                Ok(n) => note = format!("Memory limit: saved the oldest {n} packets to {}", path.display()),
+                Ok(n) => note = format!("{reason}: saved the oldest {n} packets to {}", path.display()),
                 Err(e) => self.error = Some(format!("Could not save older packets to {}: {e}", path.display())),
             }
         }
@@ -1587,7 +1611,7 @@ impl PacketariumApp {
                                     ] {
                                         ui.radio_value(&mut self.max_packets, n, label);
                                     }
-                                    ui.label(RichText::new("When the limit is reached, the oldest half is dropped.").small().color(theme::WEAK));
+                                    ui.label(RichText::new("When the limit is reached, or the computer runs low on memory, the oldest half is dropped.").small().color(theme::WEAK));
                                     ui.separator();
                                     let mut save = self.autosave_dir.is_some();
                                     if ui.checkbox(&mut save, "Save dropped packets to a folder (.pcap)").changed() {

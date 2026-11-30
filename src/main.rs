@@ -30,6 +30,7 @@ mod icon;
 mod icons;
 mod inflate;
 mod jsonview;
+mod memory;
 mod overview;
 mod packet;
 mod procs;
