@@ -390,7 +390,8 @@ const BUILDER_FIELDS: &[(&str, &str, &[&str], &str, bool)] = &[
     ("payload", "payload bytes", &["contains", "~", "=="], "text, or hex like 0x1603", false),
     ("info", "Info column text", &["contains", "~"], "login", false),
     ("stream", "conversation number", &["==", "!="], "3", false),
-    ("process", "program (live capture)", &["==", "!=", "contains"], "chrome.exe", false),
+    ("process", "program (live capture)", &["==", "!=", "contains"], "game.exe", false),
+    ("tcp problem", "TCP analysis", &["is", "is not"], "retransmission, reset, zero_window, out_of_order, duplicate_ack or any", false),
 ];
 
 const EXAMPLES: &[(&str, &str)] = &[
@@ -404,6 +405,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("!(arp || dns || mdns)", "hide background chatter"),
     ("len > 1000", "big packets"),
     ("tcp.problem", "retransmissions, resets, zero windows…"),
+    ("process contains game", "traffic of programs with \"game\" in their name (live capture)"),
     ("src == 192.168.0.0/16 && dst != 192.168.0.0/16", "LAN → internet"),
 ];
 
@@ -418,8 +420,10 @@ const CAPTURE_EXAMPLES: &[(&str, &str)] = &[
     ("len > 1000", "big packets only"),
 ];
 
-const QUICK_PROTOS: &[&str] = &["http", "tls", "dns", "quic", "tcp", "udp", "icmp", "arp"];
-const CAPTURE_PROTOS: &[&str] = &["tcp", "udp", "dns", "icmp", "arp", "ipv6"];
+const QUICK_PROTOS: &[&str] = &["http", "tls", "quic", "dns", "tcp", "udp", "icmp", "arp", "ipv6"];
+const CAPTURE_PROTOS: &[&str] = &["tcp", "udp", "dns", "quic", "icmp", "arp", "ipv6"];
+/// Local-network protocols (both filters understand them).
+const LOCAL_PROTOS: &[&str] = &["dhcp", "mdns", "llmnr", "ssdp", "nbns", "ntp"];
 
 /// Keyboard shortcuts by topic: (keys, action). "+" joins keys of one combination.
 const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
@@ -482,7 +486,7 @@ const FILTER_GROUPS: &[(&str, &[(&str, &str, bool)])] = &[
     (
         "Programs & TCP health",
         &[
-            ("process == chrome.exe", "traffic of one program (live capture)", false),
+            ("process == game.exe", "traffic of one program (live capture)", false),
             ("tcp.problem", "any TCP problem below", true),
             ("retransmission", "also out_of_order, duplicate_ack, zero_window, reset", true),
         ],
@@ -1982,12 +1986,22 @@ impl PacketariumApp {
             let expr = if value.is_empty() {
                 String::new()
             } else {
-                let v = if matches!(fname, "payload" | "info") && !(value.starts_with("0x") || value.starts_with('"')) {
+                let v = if matches!(fname, "payload" | "info" | "process") && !(value.starts_with("0x") || value.starts_with('"')) {
                     format!("\"{}\"", value.replace('"', "\\\""))
                 } else {
                     value.to_string()
                 };
-                format!("{fname} {} {v}", ops[op_idx])
+                if fname == "tcp problem" {
+                    // These are bare words in the filter language: "reset", "!reset".
+                    let word = if value.eq_ignore_ascii_case("any") { "tcp.problem".to_string() } else { value.to_ascii_lowercase() };
+                    if ops[op_idx] == "is" {
+                        word
+                    } else {
+                        format!("!{word}")
+                    }
+                } else {
+                    format!("{fname} {} {v}", ops[op_idx])
+                }
             };
             let ready = !expr.is_empty();
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2014,6 +2028,52 @@ impl PacketariumApp {
                 }
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Local network").color(theme::WEAK));
+            for p in LOCAL_PROTOS {
+                if chip(ui, *p, theme::proto_color(p)).on_hover_text(format!("+ and {p}")).clicked() {
+                    add = Some((p.to_string(), "&&"));
+                }
+            }
+        });
+        if !capture {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("TCP problems").color(theme::WEAK));
+                for (word, desc) in [
+                    ("tcp.problem", "any of these"),
+                    ("retransmission", "data sent again"),
+                    ("out_of_order", "data arrived out of order"),
+                    ("duplicate_ack", "the receiver asked again for missing data"),
+                    ("zero_window", "the receiver's buffer is full"),
+                    ("reset", "the connection was aborted"),
+                ] {
+                    if chip(ui, word, theme::WARN).on_hover_text(format!("{desc} · + and {word}")).clicked() {
+                        add = Some((word.to_string(), "&&"));
+                    }
+                }
+            });
+            // Programs with the most traffic (known during live captures).
+            let mut by_program: HashMap<&str, u64> = HashMap::new();
+            for s in &self.streams.streams {
+                if let Some(p) = &s.process {
+                    *by_program.entry(p.as_ref()).or_default() += s.bytes_client + s.bytes_server;
+                }
+            }
+            let mut programs: Vec<(&str, u64)> = by_program.into_iter().collect();
+            programs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Busiest programs").color(theme::WEAK));
+                if programs.is_empty() {
+                    ui.label(RichText::new("shown during a live capture").small().color(theme::WEAK));
+                }
+                for (name, bytes) in programs.into_iter().take(8) {
+                    let expr = format!("process == \"{}\"", name.replace('"', "\\\""));
+                    if chip(ui, name, theme::ACCENT2).on_hover_text(format!("{} · + and {expr}", human_bytes(bytes))).clicked() {
+                        add = Some((expr, "&&"));
+                    }
+                }
+            });
+        }
         // Busiest servers (by bytes), so you can click one instead of typing it.
         let mut top: Vec<(u64, String, IpAddr)> = self
             .streams
