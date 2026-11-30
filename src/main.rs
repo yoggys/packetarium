@@ -43,6 +43,9 @@ mod titlebar;
 
 use eframe::egui;
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub const APP_NAME: &str = "Packetarium";
 pub const APP_ID: &str = "dev.packetarium.Packetarium";
 
