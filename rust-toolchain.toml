@@ -1,0 +1,7 @@
+# Rust 1.100+ links the thread-waiting functions from vertdll.dll because the
+# pcap crate still pulls in windows-sys 0.36, and the app crashes on Windows
+# (rust-lang/rust#165915). Stay on 1.99.1 until pcap moves to a newer
+# windows-sys; the Windows CI jobs check the exe for vertdll.dll.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]

@@ -44,7 +44,7 @@ jobs:
       - name: Check the wait/wake imports
         shell: pwsh
         run: |
-          # Fails if the exe imports thread waiting from vertdll.dll (crashes on start; see src/winsync.rs).
+          # Fails if the exe imports thread waiting from vertdll.dll (crashes when a thread waits; see rust-toolchain.toml).
           if (Select-String -Path target/release/packetarium.exe -Pattern 'vertdll.dll' -SimpleMatch -Quiet) {
             Write-Error 'packetarium.exe imports from vertdll.dll'; exit 1
           }
