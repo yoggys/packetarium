@@ -326,6 +326,17 @@ enum SaveKind {
     MessagesJson,
 }
 
+/// Where the packet list was scrolled last frame, to tell when the user scrolls
+/// away from the newest packets or back down to them.
+#[derive(Clone, Copy, Default)]
+struct ListScroll {
+    offset: f32,
+    content: f32,
+    max: f32,
+    /// Until when (app time) the last wheel or scrollbar input counts as the user's.
+    user_until: f64,
+}
+
 struct PacketCache {
     idx: usize,
     text: String,
@@ -612,6 +623,7 @@ pub struct PacketariumApp {
     selected_stream: Option<usize>,
     selected_msg: Option<usize>,
     autoscroll: bool,
+    packet_scroll: ListScroll,
     compact_binary: bool,
     json_as_text: bool,
     msg_search: String,
@@ -731,6 +743,7 @@ impl PacketariumApp {
             selected_stream: None,
             selected_msg: None,
             autoscroll: true,
+            packet_scroll: ListScroll::default(),
             compact_binary: true,
             json_as_text: false,
             msg_search: String::new(),
@@ -2931,7 +2944,15 @@ impl PacketariumApp {
         let mut double = None;
         let mut new_filter: Option<String> = None;
         let mut copy: Option<String> = None;
-        ui.push_id("packet_table", |ui| {
+        // Wheel or scrollbar input over the list: the user is scrolling it.
+        let area = ui.max_rect();
+        if ui.input(|i| {
+            i.pointer.hover_pos().is_some_and(|p| area.contains(p)) && (i.raw_scroll_delta.y != 0.0 || i.pointer.primary_down())
+        }) {
+            self.packet_scroll.user_until = ui.input(|i| i.time) + 0.6;
+        }
+        let mut jumped = false;
+        let out = ui.push_id("packet_table", |ui| {
             ui.style_mut().interaction.selectable_labels = false;
             // Shown columns in their fixed order; the program column only once programs are known.
             let cols: Vec<Col> = Col::ALL
@@ -2952,6 +2973,11 @@ impl PacketariumApp {
             }
             if let Some(row) = self.scroll_packet_row.take() {
                 table = table.scroll_to_row(row, Some(egui::Align::Center));
+                jumped = true;
+            } else if self.autoscroll && self.packet_scroll.offset < self.packet_scroll.max - 1.0 {
+                // Following but not at the end (just switched back on, or packets
+                // arrived faster than the list caught up): go to the end.
+                table = table.vertical_scroll_offset(self.packet_scroll.max);
             }
             table
                 .min_scrolled_height(0.0)
@@ -3104,8 +3130,9 @@ impl PacketariumApp {
                             });
                         });
                     });
-                });
+                })
         });
+        self.track_packet_scroll(ui, out.inner, jumped);
         if let Some(i) = clicked {
             self.selected_packet = Some(i);
             self.autoscroll = false;
@@ -3121,6 +3148,23 @@ impl PacketariumApp {
         if let Some(c) = copy {
             ui.ctx().copy_text(c);
         }
+    }
+
+    /// Turns following new packets off when the user scrolls up, and back on
+    /// when they scroll down to the end of the list.
+    fn track_packet_scroll(&mut self, ui: &egui::Ui, out: egui::scroll_area::ScrollAreaOutput<()>, jumped: bool) {
+        let offset = out.state.clamped_offset().y;
+        let content = out.content_size.y;
+        let max = (content - out.inner_rect.height()).max(0.0);
+        let prev = self.packet_scroll;
+        let by_user = ui.input(|i| i.time) < prev.user_until;
+        let at_end = offset >= max - 1.0;
+        if self.autoscroll && by_user && offset < prev.offset - 0.5 && content >= prev.content && !at_end {
+            self.autoscroll = false;
+        } else if !self.autoscroll && by_user && !jumped && offset > prev.offset + 0.5 && at_end {
+            self.autoscroll = true;
+        }
+        self.packet_scroll = ListScroll { offset, content, max, ..prev };
     }
 
     fn open_stream(&mut self, sid: usize) {
