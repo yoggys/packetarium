@@ -24,6 +24,9 @@ pcap = "2.2"
 flate2 = "1"
 rfd = "0.18"
 regex = "1"
+# Faster than the system allocator for the many small allocations of decoded
+# packets, and threads don't wait on each other when freeing.
+mimalloc = { version = "0.1", default-features = false }
 
 [build-dependencies]
 winresource = "0.1"

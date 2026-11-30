@@ -496,12 +496,6 @@ fn guess_roles(a: Endpoint, b: Endpoint) -> (Endpoint, Endpoint) {
 }
 
 impl StreamTable {
-    pub fn clear(&mut self) {
-        self.streams.clear();
-        self.map.clear();
-        self.last_note = None;
-    }
-
     /// Add a packet. Returns the id of the stream it belongs to (TCP/UDP only).
     pub fn add(&mut self, p: &ParsedPacket) -> Option<usize> {
         let proto = p.ip_proto?;

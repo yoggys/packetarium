@@ -678,6 +678,8 @@ pub struct PacketariumApp {
     /// A per-user environment change running in the background: Windows tells every
     /// open window about it, which can take seconds. Sends the message to show.
     env_job: Option<Receiver<Result<String, String>>>,
+    /// Saving packets dropped by the memory limit, in the background.
+    save_job: Option<Receiver<Result<String, String>>>,
     decrypted: HashMap<usize, DecState>,
 }
 
@@ -787,6 +789,7 @@ impl PacketariumApp {
             autosave_dir: None,
             keylog: None,
             env_job: None,
+            save_job: None,
             decrypted: HashMap::new(),
         };
         let driver_ready = matches!(app.driver, DriverSetup::Ready);
@@ -1051,11 +1054,18 @@ impl PacketariumApp {
     // ───────────────────────────── capture ─────────────────────────────
 
     fn clear(&mut self) {
-        self.packets.clear();
-        self.total_bytes = 0;
-        self.streams.clear();
-        self.first_ts = None;
+        let packets = std::mem::take(&mut self.packets);
+        let mut streams = std::mem::take(&mut self.streams);
+        let stream_list = std::mem::take(&mut streams.streams);
+        let decrypted = std::mem::take(&mut self.decrypted);
+        free_later(move || {
+            free_gradually(packets);
+            free_gradually(stream_list);
+            drop((streams, decrypted));
+        });
         self.filtered.clear();
+        self.total_bytes = 0;
+        self.first_ts = None;
         self.filter_gen += 1;
         self.stream_visible.clear();
         self.visible_streams.clear();
@@ -1074,7 +1084,6 @@ impl PacketariumApp {
         self.find.key = None;
         self.find.hit = None;
         self.stream_spark = None;
-        self.decrypted.clear();
     }
 
     fn start_capture(&mut self) {
@@ -1288,19 +1297,32 @@ impl PacketariumApp {
     /// conversations and the view from the newer half.
     fn trim_oldest(&mut self, reason: &str) {
         let half = self.packets.len() / 2;
-        let old: Vec<ParsedPacket> = self.packets.drain(..half).collect();
-        let newer = std::mem::take(&mut self.packets);
-        let mut note = format!("{reason}: dropped the oldest {half} packets");
-        if let (Some(dir), Some(first)) = (self.autosave_dir.clone(), old.first()) {
-            let path = std::path::Path::new(&dir).join(format!("packetarium-{}.pcap", clock::file_stamp(first.ts)));
-            let res = std::fs::File::create(&path).and_then(|f| export::write_pcap(std::io::BufWriter::new(f), first.linktype, old.iter()));
-            match res {
-                Ok(n) => note = format!("{reason}: saved the oldest {n} packets to {}", path.display()),
-                Err(e) => self.error = Some(format!("Could not save older packets to {}: {e}", path.display())),
+        let newer = self.packets.split_off(half);
+        let old = std::mem::take(&mut self.packets);
+        self.status = format!("{reason}: dropped the oldest {half} packets");
+        // Saving and freeing the old half happen on another thread, so the window keeps going.
+        match (self.autosave_dir.clone(), old.first().map(|p| (p.ts, p.linktype))) {
+            (Some(dir), Some((ts, linktype))) => {
+                let path = std::path::Path::new(&dir).join(format!("packetarium-{}.pcap", clock::file_stamp(ts)));
+                let reason = reason.to_string();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.save_job = Some(rx);
+                self.status = format!("{reason}: saving the oldest {half} packets to {}…", path.display());
+                let _ = std::thread::Builder::new().name("save-old".into()).spawn(move || {
+                    let res =
+                        std::fs::File::create(&path).and_then(|f| export::write_pcap(std::io::BufWriter::new(f), linktype, old.iter()));
+                    let _ = tx.send(match res {
+                        Ok(n) => Ok(format!("{reason}: saved the oldest {n} packets to {}", path.display())),
+                        Err(e) => Err(format!("Could not save older packets to {}: {e}", path.display())),
+                    });
+                    free_gradually(old);
+                });
             }
+            _ => free_later(move || free_gradually(old)),
         }
-        drop(old);
         self.clear();
+        self.packets.reserve(newer.len());
+        self.filtered.reserve(newer.len());
         for mut p in newer {
             // Undo what ingest added; it's recomputed.
             if let Some(n) = p.tcp_note.take() {
@@ -1311,7 +1333,6 @@ impl PacketariumApp {
             p.layers.retain(|l| l.name != "Analysis");
             self.ingest(p);
         }
-        self.status = note;
     }
 
     // ───────────────────────────── filtering ─────────────────────────────
@@ -3516,19 +3537,8 @@ impl PacketariumApp {
     }
 
     fn poll_env_job(&mut self) {
-        let Some(rx) = &self.env_job else { return };
-        match rx.try_recv() {
-            Ok(Ok(msg)) => {
-                self.status = msg;
-                self.env_job = None;
-            }
-            Ok(Err(e)) => {
-                self.error = Some(e);
-                self.env_job = None;
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => self.env_job = None,
-        }
+        poll_job(&mut self.env_job, &mut self.status, &mut self.error);
+        poll_job(&mut self.save_job, &mut self.status, &mut self.error);
     }
 
     /// Point SSLKEYLOGFILE (for this user) at a file in our settings folder and load it.
@@ -4731,5 +4741,39 @@ impl eframe::App for PacketariumApp {
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.024, 0.027, 0.07, 1.0]
+    }
+}
+
+/// Shows a background job's result (status message or error) once it's done.
+fn poll_job(job: &mut Option<Receiver<Result<String, String>>>, status: &mut String, error: &mut Option<String>) {
+    let Some(rx) = job else { return };
+    match rx.try_recv() {
+        Ok(Ok(msg)) => {
+            *status = msg;
+            *job = None;
+        }
+        Ok(Err(e)) => {
+            *error = Some(e);
+            *job = None;
+        }
+        Err(TryRecvError::Empty) => {}
+        Err(TryRecvError::Disconnected) => *job = None,
+    }
+}
+
+/// Runs `free` on another thread: freeing millions of packets takes long
+/// enough to freeze the window.
+fn free_later(free: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name("free".into()).spawn(free);
+}
+
+/// Frees `items` a few thousand at a time with short pauses. Freeing them all
+/// at full speed, even on another thread, slowed the window down, because all
+/// threads share the memory allocator.
+fn free_gradually<T>(mut items: Vec<T>) {
+    const CHUNK: usize = 4096;
+    while !items.is_empty() {
+        items.truncate(items.len().saturating_sub(CHUNK));
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
