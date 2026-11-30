@@ -186,6 +186,13 @@ impl Tree {
         self.nodes[idx as usize].end = self.nodes.len() as u32;
     }
 
+    /// True when both trees have the same nodes (keys, nesting and sizes), so
+    /// one's expanded / collapsed state fits the other.
+    fn same_shape(&self, other: &Tree) -> bool {
+        self.nodes.len() == other.nodes.len()
+            && self.nodes.iter().zip(&other.nodes).all(|(a, b)| a.depth == b.depth && a.kind == b.kind && a.key == b.key)
+    }
+
     fn refresh(&mut self) {
         self.visible.clear();
         let mut i = 0;
@@ -256,10 +263,19 @@ impl Tree {
 pub fn json_tree(ui: &mut egui::Ui, id: egui::Id, v: &Json) {
     let fp = fingerprint(v);
     let cached = ui.data_mut(|d| d.get_temp::<Arc<Mutex<Tree>>>(id));
-    let state = match cached.filter(|t| t.lock().map(|t| t.fingerprint == fp).unwrap_or(false)) {
+    let state = match cached.clone().filter(|t| t.lock().map(|t| t.fingerprint == fp).unwrap_or(false)) {
         Some(t) => t,
         None => {
-            let t = Arc::new(Mutex::new(Tree::new(v, fp)));
+            let mut tree = Tree::new(v, fp);
+            // The same document parsed again (e.g. the view was rebuilt while
+            // capturing): keep what the user had expanded or collapsed.
+            if let Some(old) = &cached {
+                let old = old.lock().unwrap_or_else(|e| e.into_inner());
+                if tree.same_shape(&old) {
+                    tree.open.clone_from(&old.open);
+                }
+            }
+            let t = Arc::new(Mutex::new(tree));
             ui.data_mut(|d| {
                 d.insert_temp(id, t.clone());
                 // Keep only the most recently opened trees in memory.
