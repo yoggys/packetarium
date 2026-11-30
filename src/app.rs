@@ -2946,9 +2946,7 @@ impl PacketariumApp {
         let mut copy: Option<String> = None;
         // Wheel or scrollbar input over the list: the user is scrolling it.
         let area = ui.max_rect();
-        if ui.input(|i| {
-            i.pointer.hover_pos().is_some_and(|p| area.contains(p)) && (i.raw_scroll_delta.y != 0.0 || i.pointer.primary_down())
-        }) {
+        if ui.input(|i| i.pointer.hover_pos().is_some_and(|p| area.contains(p)) && (i.is_scrolling() || i.pointer.primary_down())) {
             self.packet_scroll.user_until = ui.input(|i| i.time) + 0.6;
         }
         let mut jumped = false;
