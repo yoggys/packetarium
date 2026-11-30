@@ -10,7 +10,11 @@ use crate::packet::{fmt_endpoint, ParsedPacket, IPPROTO_TCP, IPPROTO_UDP};
 pub type Endpoint = (IpAddr, u16);
 
 /// Out-of-order segments kept per direction before we give up on a missing one.
-const MAX_PENDING: usize = 256;
+/// Out-of-order segments kept while waiting for a hole to fill. Windows captures
+/// can show segments several MB late, so this is generous.
+const MAX_PENDING: usize = 8192;
+/// Separate byte ranges remembered per direction to tell resent data from late data.
+const MAX_SEEN_RANGES: usize = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct FlowKey {
@@ -56,6 +60,20 @@ struct DirState {
     last_ack: Option<(u32, u16)>,
     /// Data sent and not yet acknowledged: (relative end offset, time sent).
     unacked: VecDeque<(u64, f64)>,
+    /// Sequence analysis on absolute numbers: highest sequence number sent so far (plus length).
+    next_seq: Option<u32>,
+    /// Latest acknowledgement number this side sent.
+    last_ack_no: Option<u32>,
+    /// Duplicate ACKs in a row, and when the last one was seen.
+    dup_acks: u32,
+    last_dup_ack_time: f64,
+    /// Relative byte ranges captured so far (start → end), merged when they touch.
+    seen: BTreeMap<u64, u64>,
+}
+
+/// `a` comes before `b` in sequence space (wrapping).
+fn seq_lt(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
 }
 
 /// TCP connection quality, as seen from the capture point.
@@ -99,6 +117,26 @@ impl TcpHealth {
 }
 
 impl DirState {
+    /// Whether any byte of start..end was captured before.
+    fn seen_before(&self, start: u64, end: u64) -> bool {
+        self.seen.range(..end).next_back().is_some_and(|(_, &e)| e > start)
+    }
+
+    fn mark_seen(&mut self, mut start: u64, mut end: u64) {
+        // Merge with every range that touches start..end.
+        let touching: Vec<u64> = self.seen.range(..=end).rev().take_while(|(_, &e)| e >= start).map(|(&s, _)| s).collect();
+        for s in touching {
+            if let Some(e) = self.seen.remove(&s) {
+                start = start.min(s);
+                end = end.max(e);
+            }
+        }
+        self.seen.insert(start, end);
+        while self.seen.len() > MAX_SEEN_RANGES {
+            self.seen.pop_first();
+        }
+    }
+
     fn accept(&mut self, rel: u64, ts: f64, idx: usize, data: &[u8], out: &mut Vec<Delivery>) {
         let end = rel + data.len() as u64;
         if end <= self.next {
@@ -307,6 +345,53 @@ impl Stream {
         } else if t.syn() && t.ack_flag() && h.connect_time.is_none() {
             h.connect_time = h.syn_ts.map(|s| (p.ts - s).max(0.0));
         }
+        // Classify the segment before reassembly changes anything.
+        let seglen = payload.len() as u32 + u32::from(t.syn()) + u32::from(t.fin());
+        if seglen > 0 {
+            let [a, b] = &mut self.dirs;
+            let (fwd, rev) = if d == 0 { (a, b) } else { (b, a) };
+            // Offset of the payload from the start of this direction (as reassembly counts it).
+            let start_seq = if t.syn() { t.seq.wrapping_add(1) } else { t.seq };
+            let base = fwd.base.unwrap_or(start_seq);
+            let rel = start_seq.wrapping_sub(base) as u64;
+            if let Some(next) = fwd.next_seq {
+                let end = t.seq.wrapping_add(seglen);
+                if seglen <= 1 && !t.syn() && !t.fin() && !t.rst() && t.seq.wrapping_add(1) == next {
+                    note = Some("keep-alive");
+                } else if seq_lt(t.seq, next) {
+                    // Behind the newest data: resent (seen before) or just late (never seen).
+                    let already_acked = rev.last_ack_no.is_some_and(|ack| !seq_lt(ack, end));
+                    let seen = payload.is_empty() || fwd.seen_before(rel, rel + payload.len() as u64);
+                    // The receiver keeps asking for older data (duplicate ACKs) and this
+                    // segment is at or after what it asked for.
+                    let asked = rev.last_ack_no.is_some_and(|ack| !seq_lt(t.seq, ack));
+                    note = Some(if rev.dup_acks >= 2 && asked && p.ts - rev.last_dup_ack_time < 0.02 {
+                        "fast retransmission"
+                    } else if !seen {
+                        "out of order"
+                    } else if already_acked {
+                        "spurious retransmission"
+                    } else {
+                        "retransmission"
+                    });
+                }
+            }
+            if fwd.next_seq.map_or(true, |next| seq_lt(next, t.seq.wrapping_add(seglen))) {
+                fwd.next_seq = Some(t.seq.wrapping_add(seglen));
+            }
+            if !payload.is_empty() && rel < (1u64 << 31) {
+                fwd.mark_seen(rel, rel + payload.len() as u64);
+            }
+        }
+        let h = &mut self.health;
+        match note {
+            Some("retransmission" | "fast retransmission" | "spurious retransmission") => {
+                h.retransmissions += 1;
+                h.retransmitted_bytes += payload.len() as u64;
+            }
+            Some("out of order") => h.out_of_order += 1,
+            _ => {}
+        }
         // RTT: this side acknowledges data the other side sent.
         if t.ack_flag() {
             let other = &mut self.dirs[1 - d];
@@ -336,16 +421,10 @@ impl Stream {
                 // Anything "before" the base wraps to a huge offset; ignore it.
                 if rel < (1u64 << 31) {
                     let end = rel + payload.len() as u64;
-                    if rel < st.next || st.pending.contains_key(&rel) {
-                        h.retransmissions += 1;
-                        h.retransmitted_bytes += payload.len() as u64;
-                        note = Some("retransmission");
+                    if note.is_some_and(|n| n.ends_with("retransmission")) {
                         // Karn's rule: no RTT samples from retransmitted data.
                         st.unacked.retain(|(e, _)| *e <= rel);
-                    } else if rel < st.max_end {
-                        h.out_of_order += 1;
-                        note = Some("out of order");
-                    } else if st.unacked.len() < 4096 {
+                    } else if note.is_none() && rel >= st.max_end && st.unacked.len() < 4096 {
                         st.unacked.push_back((end, p.ts));
                     }
                     st.max_end = st.max_end.max(end);
@@ -355,8 +434,15 @@ impl Stream {
                 if st.last_ack == Some((t.ack, t.window)) {
                     h.duplicate_acks += 1;
                     note = Some("duplicate ACK");
+                    st.dup_acks += 1;
+                    st.last_dup_ack_time = p.ts;
+                } else {
+                    st.dup_acks = 0;
                 }
                 st.last_ack = Some((t.ack, t.window));
+            }
+            if t.ack_flag() && st.last_ack_no.map_or(true, |a| !seq_lt(t.ack, a)) {
+                st.last_ack_no = Some(t.ack);
             }
             if t.window == 0 && !t.rst() && !t.syn() {
                 h.zero_windows += 1;
@@ -585,7 +671,8 @@ mod tests {
         assert_eq!(add(1, seg(S, 80, C, 5000, 900, 101, 0x12, 1000, b""), 0.030), None);
         assert_eq!(add(2, seg(C, 5000, S, 80, 101, 901, 0x18, 1000, b"abcd"), 0.031), None);
         assert_eq!(add(3, seg(S, 80, C, 5000, 901, 105, 0x10, 1000, b""), 0.061), None); // acks 4 bytes after 30 ms
-        assert_eq!(add(4, seg(C, 5000, S, 80, 101, 901, 0x18, 1000, b"abcd"), 0.2), Some("retransmission"));
+                                                                                         // Already acknowledged at 0.061, so resending it was unnecessary.
+        assert_eq!(add(4, seg(C, 5000, S, 80, 101, 901, 0x18, 1000, b"abcd"), 0.2), Some("spurious retransmission"));
         assert_eq!(add(5, seg(S, 80, C, 5000, 901, 105, 0x10, 1000, b""), 0.21), Some("duplicate ACK"));
         assert_eq!(add(6, seg(C, 5000, S, 80, 109, 901, 0x18, 1000, b"ijkl"), 0.22), None); // 105..109 missing
         assert_eq!(add(7, seg(C, 5000, S, 80, 105, 901, 0x18, 1000, b"efgh"), 0.23), Some("out of order"));

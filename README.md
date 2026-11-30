@@ -149,7 +149,8 @@ Display filter only:
 | `info contains login` | text of the Info column |
 | `stream == 12` | one conversation |
 | `process == game.exe`, `process contains game` | traffic of one program (live capture) |
-| `retransmission` `out_of_order` `duplicate_ack` `zero_window` `reset` | TCP problems; `tcp.problem` matches any of them |
+| `retransmission` `out_of_order` `duplicate_ack` `zero_window` `reset` | TCP problems; `tcp.problem` matches any of them. `retransmission` includes `fast_retransmission` and `spurious_retransmission` |
+| `keep_alive` | keep-alive packets (normal, not counted as a problem) |
 
 The capture filter is translated into the kernel's packet-filter language before the capture starts (hover the ✓ next to it to see the result). Raw kernel syntax such as `net 10.0.0.0/8` is accepted there as well.
 

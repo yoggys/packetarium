@@ -63,7 +63,7 @@ pub fn compute(packets: &[ParsedPacket], visible: &[usize], streams: &StreamTabl
             e.0 += len;
             e.1 += 1;
         }
-        if let Some(n) = p.tcp_note {
+        if let Some(n) = p.tcp_note.filter(|n| crate::filter::is_problem(n)) {
             *problems.entry(n).or_default() += 1;
         }
         st.packets += 1;
