@@ -391,7 +391,13 @@ const BUILDER_FIELDS: &[(&str, &str, &[&str], &str, bool)] = &[
     ("info", "Info column text", &["contains", "~"], "login", false),
     ("stream", "conversation number", &["==", "!="], "3", false),
     ("process", "program (live capture)", &["==", "!=", "contains"], "game.exe", false),
-    ("tcp problem", "TCP analysis", &["is", "is not"], "retransmission, reset, zero_window, out_of_order, duplicate_ack or any", false),
+    (
+        "tcp problem",
+        "TCP analysis",
+        &["is", "is not"],
+        "retransmission, out_of_order, duplicate_ack, zero_window, reset, keep_alive or any",
+        false,
+    ),
 ];
 
 const EXAMPLES: &[(&str, &str)] = &[
@@ -488,7 +494,8 @@ const FILTER_GROUPS: &[(&str, &[(&str, &str, bool)])] = &[
         &[
             ("process == game.exe", "traffic of one program (live capture)", false),
             ("tcp.problem", "any TCP problem below", true),
-            ("retransmission", "also out_of_order, duplicate_ack, zero_window, reset", true),
+            ("retransmission", "also fast_retransmission, spurious_retransmission, out_of_order, duplicate_ack, zero_window, reset", true),
+            ("keep_alive", "keep-alive packets (normal, not a problem)", true),
         ],
     ),
     (
@@ -2048,7 +2055,9 @@ impl PacketariumApp {
                 ui.label(RichText::new("TCP problems").color(theme::WEAK));
                 for (word, desc) in [
                     ("tcp.problem", "any of these"),
-                    ("retransmission", "data sent again"),
+                    ("retransmission", "data sent again (any kind)"),
+                    ("fast_retransmission", "resent quickly after duplicate ACKs"),
+                    ("spurious_retransmission", "resent although it had already arrived"),
                     ("out_of_order", "data arrived out of order"),
                     ("duplicate_ack", "the receiver asked again for missing data"),
                     ("zero_window", "the receiver's buffer is full"),
@@ -3014,7 +3023,7 @@ impl PacketariumApp {
                                         }
                                     }
                                     Col::Info => {
-                                        let col = if p.tcp_note.is_some() { theme::WARN } else { theme::TEXT };
+                                        let col = if p.tcp_note.is_some_and(crate::filter::is_problem) { theme::WARN } else { theme::TEXT };
                                         ui.add(egui::Label::new(RichText::new(&p.info).color(col)).truncate());
                                     }
                                 }

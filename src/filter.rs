@@ -226,6 +226,11 @@ fn field_of(w: &str) -> Option<(Field, Option<&'static str>)> {
     Some(f)
 }
 
+/// TCP notes that point at a problem (a keep-alive is normal).
+pub fn is_problem(note: &str) -> bool {
+    note != "keep-alive"
+}
+
 fn port_by_name(w: &str) -> Option<u64> {
     Some(match w.to_ascii_lowercase().as_str() {
         "http" => 80,
@@ -415,7 +420,9 @@ impl Parser {
                 Value::Str(v.to_ascii_lowercase())
             }
             Field::Analysis => {
-                return Err("use the words retransmission, out_of_order, duplicate_ack, zero_window, reset or tcp.problem".into())
+                return Err("use the words retransmission, fast_retransmission, spurious_retransmission, out_of_order, duplicate_ack, \
+                     zero_window, reset, keep_alive or tcp.problem"
+                    .into())
             }
             Field::Payload | Field::Info | Field::Process => {
                 if numeric_op {
@@ -692,7 +699,11 @@ fn cmp(f: Field, op: Op, v: &Value, p: &ParsedPacket, names: &NameMap) -> bool {
             _ => false,
         },
         Field::Analysis => match (v, p.tcp_note) {
-            (Value::Str(w), Some(note)) => w == "tcp.problem" || TCP_NOTES.iter().any(|(k, n)| k == w && *n == note),
+            (Value::Str(w), Some(note)) => match w.as_str() {
+                "tcp.problem" => is_problem(note),
+                "retransmission" => note.ends_with("retransmission"),
+                _ => TCP_NOTES.iter().any(|(k, n)| k == w && *n == note),
+            },
             _ => false,
         },
         Field::Info => match v {
@@ -747,6 +758,12 @@ mod tests {
         assert!(!m("process != chrome", &p, &n));
         assert!(m("retransmission", &p, &n));
         assert!(m("tcp.problem && !reset", &p, &n));
+        p.tcp_note = Some("fast retransmission");
+        assert!(m("retransmission && fast_retransmission && !spurious_retransmission", &p, &n));
+        p.tcp_note = Some("keep-alive");
+        assert!(m("keep_alive", &p, &n));
+        assert!(!m("tcp.problem", &p, &n), "a keep-alive isn't a problem");
+        assert!(!m("retransmission", &p, &n));
         assert!(Filter::parse("process > 3").is_err());
         assert!(capture_filter_to_bpf("process == x").is_err());
     }

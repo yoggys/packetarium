@@ -15,8 +15,13 @@ pub const IPPROTO_UDP: u8 = 17;
 pub const APP_PROTOS: &[&str] = &["http", "tls", "dns", "mdns", "llmnr", "quic", "dhcp", "ntp", "ssdp", "nbns"];
 
 /// TCP analysis words for the display filter, and the note each one matches.
+/// "retransmission" also matches fast and spurious retransmissions; "keep_alive"
+/// marks a harmless keep-alive and isn't a problem.
 pub const TCP_NOTES: &[(&str, &str)] = &[
     ("retransmission", "retransmission"),
+    ("fast_retransmission", "fast retransmission"),
+    ("spurious_retransmission", "spurious retransmission"),
+    ("keep_alive", "keep-alive"),
     ("out_of_order", "out of order"),
     ("duplicate_ack", "duplicate ACK"),
     ("zero_window", "zero window"),
