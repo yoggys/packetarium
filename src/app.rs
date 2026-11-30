@@ -669,6 +669,7 @@ fn kind_index(kind: FilterKind) -> usize {
 impl PacketariumApp {
     pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
         theme::install(&cc.egui_ctx);
+        let crashed = crate::crash::take_previous();
         if crate::dropfiles::needed() {
             crate::dropfiles::install(&cc.egui_ctx, crate::APP_NAME);
         }
@@ -819,6 +820,12 @@ impl PacketariumApp {
             }
         } else if startup.autostart && driver_ready {
             app.start_capture();
+        }
+        if let Some(report) = crashed {
+            app.error = Some(format!(
+                "Packetarium closed because of an internal error last time. The details are in {} – please attach that file to a bug report.",
+                report.display()
+            ));
         }
         app
     }
