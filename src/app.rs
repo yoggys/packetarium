@@ -649,6 +649,9 @@ pub struct PacketariumApp {
     /// Where dropped packets are saved (None = discard).
     autosave_dir: Option<String>,
     keylog: Option<KeyLogState>,
+    /// A per-user environment change running in the background: Windows tells every
+    /// open window about it, which can take seconds. Sends the message to show.
+    env_job: Option<Receiver<Result<String, String>>>,
     decrypted: HashMap<usize, DecState>,
 }
 
@@ -753,6 +756,7 @@ impl PacketariumApp {
             max_packets: 0,
             autosave_dir: None,
             keylog: None,
+            env_job: None,
             decrypted: HashMap::new(),
         };
         let driver_ready = matches!(app.driver, DriverSetup::Ready);
@@ -1791,12 +1795,10 @@ impl PacketariumApp {
                 }
             }
             if setup_keylog {
-                self.setup_browser_keylog();
+                self.setup_browser_keylog(ui.ctx());
             }
             if forget_keylog {
-                self.keylog = None;
-                self.decrypted.clear();
-                self.invalidate_stream_views();
+                self.stop_decrypting(ui.ctx());
             }
 
             if refresh {
@@ -2112,17 +2114,51 @@ impl PacketariumApp {
                 });
             }
             ui.horizontal(|ui| {
-                if self.capture.is_some() {
+                if self.capture.is_some() || self.env_job.is_some() {
                     ui.spinner();
                 }
-                ui.label(RichText::new(&self.status).color(theme::WEAK));
+                // Badges on the right show what stays switched on; the message on the left
+                // is the latest event and gets replaced.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    chip(ui, format!("{} packets", self.packets.len()), theme::TEXT);
+                    chip(ui, human_bytes(self.total_bytes), theme::ACCENT2);
+                    chip(ui, format!("{} hostnames", self.names.values().map(|s| s.len()).sum::<usize>()), theme::ACCENT);
                     if self.elevated && cfg!(windows) {
                         chip(ui, "🛡 admin", theme::GOOD).on_hover_text("Running with Administrator rights");
                     }
-                    chip(ui, format!("{} hostnames", self.names.values().map(|s| s.len()).sum::<usize>()), theme::ACCENT);
-                    chip(ui, human_bytes(self.total_bytes), theme::ACCENT2);
-                    chip(ui, format!("{} packets", self.packets.len()), theme::TEXT);
+                    if let Some(k) = &self.keylog {
+                        let browsers = Self::browser_keylog_path().is_some_and(|p| p.display().to_string() == k.path);
+                        let n = k.keys.len();
+                        let (text, how) = if browsers {
+                            (
+                                format!("🔑 browser keys · {n}"),
+                                "Browsers started after this was turned on write their HTTPS keys here. Restart the browser if its traffic isn't decrypted.",
+                            )
+                        } else {
+                            (format!("🔑 HTTPS keys · {n}"), "The file is re-read whenever it changes.")
+                        };
+                        chip(ui, text, theme::GOOD).on_hover_text(format!(
+                            "Decrypting HTTPS with {n} session keys from\n{}\n\n{how}\n\nTurn it off under HTTPS keys ▾ → Stop decrypting.",
+                            k.path
+                        ));
+                    }
+                    if self.max_packets > 0 {
+                        let saving = self.autosave_dir.is_some();
+                        let text = format!("keeps {} packets{}", compact_count(self.max_packets), if saving { " · 💾" } else { "" });
+                        let mut tip = format!(
+                            "Only the newest {} packets stay in memory; when the limit is reached, the oldest half is dropped.",
+                            self.max_packets
+                        );
+                        if let Some(d) = &self.autosave_dir {
+                            tip.push_str(&format!("\n\nDropped packets are saved as .pcap files in\n{d}"));
+                        }
+                        tip.push_str("\n\nChange it under Options ▾.");
+                        chip(ui, text, theme::WARN).on_hover_text(tip);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&self.status).color(theme::WEAK)).truncate())
+                            .on_hover_text(self.status.as_str());
+                    });
                 });
             });
         });
@@ -3321,25 +3357,74 @@ impl PacketariumApp {
         }
     }
 
+    /// The key log file browsers are pointed at by "Make browsers log their keys".
+    fn browser_keylog_path() -> Option<std::path::PathBuf> {
+        crate::saved::config_base().map(|b| b.join("Packetarium").join("sslkeys.log"))
+    }
+
+    /// Run an environment change in the background and show its message when done.
+    fn run_env_job(&mut self, ctx: &egui::Context, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+            ctx.request_repaint();
+        });
+        self.env_job = Some(rx);
+    }
+
+    fn poll_env_job(&mut self) {
+        let Some(rx) = &self.env_job else { return };
+        match rx.try_recv() {
+            Ok(Ok(msg)) => {
+                self.status = msg;
+                self.env_job = None;
+            }
+            Ok(Err(e)) => {
+                self.error = Some(e);
+                self.env_job = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.env_job = None,
+        }
+    }
+
     /// Point SSLKEYLOGFILE (for this user) at a file in our settings folder and load it.
-    fn setup_browser_keylog(&mut self) {
-        let Some(dir) = crate::saved::config_base().map(|b| b.join("Packetarium")) else {
+    fn setup_browser_keylog(&mut self, ctx: &egui::Context) {
+        let Some(path) = Self::browser_keylog_path() else {
             self.error = Some("No settings folder found".into());
             return;
         };
-        let path = dir.join("sslkeys.log");
-        let _ = std::fs::create_dir_all(&dir);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         if !path.exists() {
             let _ = std::fs::write(&path, b"");
         }
         let p = path.display().to_string();
-        match assoc::set_user_env("SSLKEYLOGFILE", &p) {
-            Ok(()) => {
-                self.status =
-                    format!("Browsers started from now on log their HTTPS keys to {p}. Close all browser windows and open it again.");
-                self.load_keylog(p);
-            }
-            Err(e) => self.error = Some(e),
+        self.load_keylog(p.clone());
+        self.status = "Setting up browser key logging…".into();
+        self.run_env_job(ctx, move || {
+            assoc::set_user_env("SSLKEYLOGFILE", &p)?;
+            Ok(format!("Browsers started from now on log their HTTPS keys to {p}. Close all browser windows and open it again."))
+        });
+    }
+
+    /// Stop decrypting; if browsers were pointed at our key log, undo that too.
+    fn stop_decrypting(&mut self, ctx: &egui::Context) {
+        let ours = Self::browser_keylog_path().map(|p| p.display().to_string());
+        let was_ours = cfg!(windows) && self.keylog.as_ref().is_some_and(|k| Some(&k.path) == ours.as_ref());
+        self.keylog = None;
+        self.decrypted.clear();
+        self.invalidate_stream_views();
+        if was_ours {
+            self.status = "Turning off browser key logging…".into();
+            self.run_env_job(ctx, || {
+                assoc::remove_user_env("SSLKEYLOGFILE")?;
+                Ok("Stopped decrypting. Browsers stop logging their keys once they are restarted.".into())
+            });
+        } else {
+            self.status = "Stopped decrypting HTTPS".into();
         }
     }
 
@@ -4276,6 +4361,15 @@ fn step(ui: &mut egui::Ui, n: &str, title: &str, desc: &str) {
     });
 }
 
+/// 100000 → "100k", 1000000 → "1M".
+fn compact_count(n: u64) -> String {
+    match n {
+        n if n >= 1_000_000 && n % 1_000_000 == 0 => format!("{}M", n / 1_000_000),
+        n if n >= 1_000 && n % 1_000 == 0 => format!("{}k", n / 1_000),
+        n => n.to_string(),
+    }
+}
+
 fn short(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
@@ -4476,6 +4570,7 @@ impl eframe::App for PacketariumApp {
 
         let subtitle = self.subtitle();
         titlebar::show(root, self.logo.as_ref(), &subtitle, self.capture.is_some(), &mut self.show_help);
+        self.poll_env_job();
         self.toolbar(root);
         self.status_bar(root);
         match self.tab {
