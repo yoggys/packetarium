@@ -81,3 +81,36 @@ pub fn set_user_env(name: &str, value: &str) -> Result<(), String> {
 pub fn set_user_env(_name: &str, _value: &str) -> Result<(), String> {
     Err("Set SSLKEYLOGFILE in your shell profile instead.".into())
 }
+
+/// Remove a per-user environment variable and tell running programs (Explorer)
+/// about it, so programs started afterwards no longer see it.
+#[cfg(windows)]
+pub fn remove_user_env(name: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    #[link(name = "user32")]
+    extern "system" {
+        fn SendMessageTimeoutW(hwnd: isize, msg: u32, wparam: usize, lparam: isize, flags: u32, timeout: u32, result: *mut usize) -> isize;
+    }
+    const HWND_BROADCAST: isize = 0xffff;
+    const WM_SETTINGCHANGE: u32 = 0x001A;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    // Exits with an error when the variable isn't set; that's fine.
+    std::process::Command::new("reg.exe")
+        .args(["delete", r"HKCU\Environment", "/v", name, "/f"])
+        .creation_flags(0x0800_0000)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("reg.exe: {e}"))?;
+    let area: Vec<u16> = "Environment\0".encode_utf16().collect();
+    // SAFETY: `area` is a NUL-terminated UTF-16 string alive for the call; no result is read.
+    unsafe {
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, area.as_ptr() as isize, SMTO_ABORTIFHUNG, 5000, std::ptr::null_mut());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn remove_user_env(_name: &str) -> Result<(), String> {
+    Ok(())
+}
