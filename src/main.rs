@@ -30,6 +30,7 @@ mod icon;
 mod icons;
 mod inflate;
 mod jsonview;
+mod memory;
 mod overview;
 mod packet;
 mod procs;
@@ -39,6 +40,8 @@ mod settings;
 mod stream;
 mod theme;
 mod titlebar;
+#[cfg(all(windows, target_env = "msvc"))]
+mod winsync;
 
 use eframe::egui;
 
@@ -46,6 +49,8 @@ pub const APP_NAME: &str = "Packetarium";
 pub const APP_ID: &str = "dev.packetarium.Packetarium";
 
 fn main() -> Result<(), eframe::Error> {
+    #[cfg(all(windows, target_env = "msvc"))]
+    winsync::bind();
     crash::install();
     driver::use_driver_dlls();
     let args: Vec<String> = std::env::args().skip(1).collect();
