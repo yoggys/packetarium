@@ -2,7 +2,13 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+# A new push to a branch cancels its run that's still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 # The workflow's token only needs to read the code.
 permissions:
