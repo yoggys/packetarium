@@ -41,6 +41,13 @@ jobs:
           "NPCAP_SDK=$PWD\npcap-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build
         run: cargo build --release
+      - name: Check the wait/wake imports
+        shell: pwsh
+        run: |
+          # Fails if the exe imports thread waiting from vertdll.dll (crashes on start; see src/winsync.rs).
+          if (Select-String -Path target/release/packetarium.exe -Pattern 'vertdll.dll' -SimpleMatch -Quiet) {
+            Write-Error 'packetarium.exe imports from vertdll.dll'; exit 1
+          }
       - name: Name the executable
         shell: pwsh
         run: Copy-Item target/release/packetarium.exe "packetarium-${{ env.TAG }}-windows-x64.exe"
