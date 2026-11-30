@@ -17,6 +17,7 @@ mod app;
 mod assoc;
 mod capture;
 mod clock;
+mod crash;
 mod crypto;
 mod decode;
 mod driver;
@@ -45,6 +46,7 @@ pub const APP_NAME: &str = "Packetarium";
 pub const APP_ID: &str = "dev.packetarium.Packetarium";
 
 fn main() -> Result<(), eframe::Error> {
+    crash::install();
     driver::use_driver_dlls();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Live capture usually needs admin rights: ask Windows for them up front.
