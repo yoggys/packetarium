@@ -90,7 +90,7 @@ fn paint_row(
 ) -> Option<usize> {
     let p = ui.painter();
     let f = font();
-    let row_hovered = hovered.map_or(false, |h| h >= abs && h < abs + bytes.len());
+    let row_hovered = hovered.is_some_and(|h| h >= abs && h < abs + bytes.len());
     if row_hovered {
         p.rect_filled(rect, CornerRadius::same(3), rgba(150, 130, 255, 20));
     }
@@ -116,7 +116,7 @@ fn paint_row(
             }
         }
         let base = color_of(i);
-        if hl.map_or(false, |r| r.contains(&i)) {
+        if hl.is_some_and(|r| r.contains(&i)) {
             p.rect_filled(hex_cell, CornerRadius::ZERO, with_alpha(base, 34));
             p.rect_filled(asc_cell, CornerRadius::ZERO, with_alpha(base, 34));
         }
@@ -219,7 +219,7 @@ pub fn hex_view(ui: &mut egui::Ui, id: egui::Id, data: &[u8], spans: &[Span]) {
     let hovered: Option<usize> = ui.data(|d| d.get_temp::<Option<usize>>(hover_id)).flatten();
     let span_of = |i: usize| spans.iter().rev().find(|s| s.range.contains(&i));
     let color_of = |i: usize| span_of(i).map_or(theme::TEXT, |s| s.color);
-    let hl = hovered.and_then(|h| span_of(h)).map(|s| s.range.clone());
+    let hl = hovered.and_then(span_of).map(|s| s.range.clone());
     let mut new_hover = None;
 
     ui.scope(|ui| {
@@ -292,7 +292,7 @@ pub fn stream_hex(
     let chunk_of = |abs: usize| base.partition_point(|&b| b <= abs).saturating_sub(1);
     let color_of = |abs: usize| {
         let c = chunk_of(abs);
-        if chunks.get(c).map_or(true, |c| c.from_client) {
+        if chunks.get(c).is_none_or(|c| c.from_client) {
             theme::CLIENT
         } else {
             theme::SERVER

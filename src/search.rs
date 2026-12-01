@@ -46,7 +46,7 @@ impl Pattern {
             Mode::Hex => {
                 let clean: String = text.chars().filter(|c| !c.is_whitespace() && *c != ':' && *c != '-').collect();
                 let clean = clean.strip_prefix("0x").unwrap_or(&clean);
-                if clean.is_empty() || clean.len() % 2 != 0 {
+                if clean.is_empty() || !clean.len().is_multiple_of(2) {
                     return Err("hex needs pairs of digits, e.g. 16 03 01".into());
                 }
                 let bytes: Option<Vec<u8>> = (0..clean.len()).step_by(2).map(|i| u8::from_str_radix(&clean[i..i + 2], 16).ok()).collect();
@@ -75,10 +75,7 @@ fn find(hay: &[u8], needle: &[u8], ignore_case: bool) -> Option<Range<usize>> {
     let mut i = 0;
     while i <= last_start {
         // Jump to the next possible first byte.
-        match hay[i..=last_start].iter().position(|&x| x == a || x == b) {
-            Some(off) => i += off,
-            None => return None,
-        }
+        i += hay[i..=last_start].iter().position(|&x| x == a || x == b)?;
         let w = &hay[i..i + needle.len()];
         if if ignore_case { w.eq_ignore_ascii_case(needle) } else { w == needle } {
             return Some(i..i + needle.len());

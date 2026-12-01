@@ -186,6 +186,7 @@ pub struct ParsedPacket {
     /// Hostname ↔ IP pairs learned from this packet (DNS answers, TLS SNI,
     /// HTTP Host). Boxed: most packets have none, and it's handed to the name
     /// table once the packet is stored.
+    #[allow(clippy::box_collection, reason = "one pointer instead of an empty Vec keeps every packet smaller")]
     pub learned: Option<Box<Vec<(IpAddr, String)>>>,
     /// Conversation this packet belongs to (assigned by the stream table).
     pub stream_id: Option<usize>,

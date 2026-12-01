@@ -428,7 +428,7 @@ impl Stream {
                     });
                 }
             }
-            if fwd.next_seq.map_or(true, |next| seq_lt(next, t.seq.wrapping_add(seglen))) {
+            if fwd.next_seq.is_none_or(|next| seq_lt(next, t.seq.wrapping_add(seglen))) {
                 fwd.next_seq = Some(t.seq.wrapping_add(seglen));
             }
             if !payload.is_empty() && rel < (1u64 << 31) {
@@ -493,7 +493,7 @@ impl Stream {
                 }
                 st.last_ack = Some((t.ack, t.window));
             }
-            if t.ack_flag() && st.last_ack_no.map_or(true, |a| !seq_lt(t.ack, a)) {
+            if t.ack_flag() && st.last_ack_no.is_none_or(|a| !seq_lt(t.ack, a)) {
                 st.last_ack_no = Some(t.ack);
             }
             if t.window == 0 && !t.rst() && !t.syn() {
@@ -558,7 +558,7 @@ impl StreamTable {
         let b = (p.dst_ip?, p.dst_port?);
         let key = FlowKey::new(proto, a, b);
         let tcp = p.tcp;
-        let starts_new = tcp.map_or(false, |t| t.syn() && !t.ack_flag());
+        let starts_new = tcp.is_some_and(|t| t.syn() && !t.ack_flag());
 
         let existing = self.map.get(&key).copied().filter(|&id| {
             let s = &self.streams[id];
@@ -740,6 +740,7 @@ mod tests {
     }
 
     /// A TCP frame with explicit ack number and window.
+    #[allow(clippy::too_many_arguments, reason = "test helper mirroring the TCP header fields")]
     fn seg(src: [u8; 4], sp: u16, dst: [u8; 4], dp: u16, seq: u32, ack: u32, flags: u8, win: u16, data: &[u8]) -> Vec<u8> {
         let mut f = tcp_frame(src, sp, dst, dp, seq, flags, data);
         f[42..46].copy_from_slice(&ack.to_be_bytes());

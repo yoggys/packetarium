@@ -40,7 +40,7 @@ pub fn newest_installer(text: &str) -> Option<String> {
             continue;
         }
         let Some(nums) = ver.split('.').map(|p| p.parse::<u32>().ok()).collect::<Option<Vec<u32>>>() else { continue };
-        if best.as_ref().map_or(true, |(b, _)| nums > *b) {
+        if best.as_ref().is_none_or(|(b, _)| nums > *b) {
             best = Some((nums, format!("npcap-{ver}.exe")));
         }
     }

@@ -628,9 +628,9 @@ fn addr_hit(ip: Option<IpAddr>, v: &Value, names: &NameMap) -> bool {
     match v {
         Value::Ip(x) => ip == *x,
         Value::Cidr(net, len) => in_cidr(ip, *net, *len),
-        Value::Name(n) => names.get(&ip).map_or(false, |set| set.iter().any(|s| name_matches(s, n))),
+        Value::Name(n) => names.get(&ip).is_some_and(|set| set.iter().any(|s| name_matches(s, n))),
         Value::Str(sub) => {
-            ip.to_string().contains(sub.as_str()) || names.get(&ip).map_or(false, |set| set.iter().any(|s| s.contains(sub.as_str())))
+            ip.to_string().contains(sub.as_str()) || names.get(&ip).is_some_and(|set| set.iter().any(|s| s.contains(sub.as_str())))
         }
         _ => false,
     }

@@ -123,7 +123,7 @@ pub fn detect(b: &[u8]) -> Option<Framing> {
                     && (n >= need
                         || (n == 1
                             && start == 0
-                            && f.kind.read(b, 0).map_or(false, |l| l + if includes_header { 0 } else { kind.size() } == b.len())))
+                            && f.kind.read(b, 0).is_some_and(|l| l + if includes_header { 0 } else { kind.size() } == b.len())))
                 {
                     return Some(f);
                 }
@@ -299,6 +299,7 @@ fn make_message(
 
 /// A message whose bytes are already isolated (e.g. a WebSocket payload);
 /// `label` prefixes the preview.
+#[allow(clippy::too_many_arguments, reason = "plain data passed through from the per-protocol splitters")]
 pub fn body_message(
     buf: &DirBuf,
     from_client: bool,

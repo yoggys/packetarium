@@ -22,7 +22,7 @@ fn detect_depth(body: &[u8], infl: Inflater, depth: usize) -> Option<(&'static s
         let out = infl("gzip", body)?;
         return Some(("gzip", inner(&out, infl, depth)));
     }
-    if body.len() >= 6 && body[0] & 0x0f == 8 && body[0] >> 4 <= 7 && (body[0] as u16 * 256 + body[1] as u16) % 31 == 0 {
+    if body.len() >= 6 && body[0] & 0x0f == 8 && body[0] >> 4 <= 7 && (body[0] as u16 * 256 + body[1] as u16).is_multiple_of(31) {
         if let Some(out) = infl("deflate", body) {
             return Some(("zlib", inner(&out, infl, depth)));
         }

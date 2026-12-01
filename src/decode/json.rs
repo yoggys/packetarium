@@ -300,7 +300,7 @@ impl<'a> P<'a> {
             let c = *self.b.get(self.i)?;
             self.i += 1;
             match c {
-                b'"' => return String::from_utf8(out).ok().or_else(|| None),
+                b'"' => return String::from_utf8(out).ok(),
                 b'\\' => {
                     let e = *self.b.get(self.i)?;
                     self.i += 1;
@@ -396,7 +396,7 @@ pub fn find_embedded(b: &[u8], min_len: usize, max_docs: usize) -> Vec<std::ops:
                     && (c == b'['
                         || doc
                             .get(1..)
-                            .map_or(false, |r| r.iter().find(|x| !x.is_ascii_whitespace()) == Some(&b'"') || r.first() == Some(&b'}')));
+                            .is_some_and(|r| r.iter().find(|x| !x.is_ascii_whitespace()) == Some(&b'"') || r.first() == Some(&b'}')));
                 if plausible && parse(doc).is_some() {
                     out.push(i..i + n);
                     i += n;

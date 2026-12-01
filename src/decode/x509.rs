@@ -128,6 +128,11 @@ fn name(d: &Der) -> String {
 
 fn time(d: &Der) -> String {
     let s = String::from_utf8_lossy(d.body);
+    // Cut by byte position below, so anything that isn't plain ASCII (a broken
+    // certificate) is shown as it is rather than split inside a character.
+    if !s.is_ascii() {
+        return s.into_owned();
+    }
     // UTCTime YYMMDDHHMMSSZ, GeneralizedTime YYYYMMDDHHMMSSZ
     let (y, rest) = if d.tag == 0x17 && s.len() >= 12 {
         let yy: u32 = s[..2].parse().unwrap_or(0);
@@ -264,5 +269,26 @@ mod tests {
     fn oids() {
         assert_eq!(oid_string(&[0x55, 0x04, 0x03]), "2.5.4.3");
         assert_eq!(oid_string(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]), "1.2.840.10045.2.1");
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(time(&Der { tag: 0x17, body: b"250131235959Z" }), "2025-01-31 23:59:59 UTC");
+        assert_eq!(time(&Der { tag: 0x18, body: b"20250131235959Z" }), "2025-01-31 23:59:59 UTC");
+        // Non-ASCII bytes are shown as they are, not cut inside a character.
+        assert_eq!(time(&Der { tag: 0x17, body: b"\xd6\0\0\0\0\0\0\0\0\0\0\0" }), "\u{fffd}\0\0\0\0\0\0\0\0\0\0\0");
+    }
+
+    #[test]
+    fn broken_time_found_by_fuzzing() {
+        // fuzz/artifacts/formats/crash-2cf415281255faf9825ecbd6aa74eadc2812d687, without its selector byte.
+        const CERT: &[u8] = &[
+            10, 84, 82, 65, 67, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 36, 208, 13, 10, 214, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 6, 239, 239, 239, 239, 239, 239, 239, 239, 239, 234, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239,
+            239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239,
+            239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255,
+            255, 255, 255, 224, 146, 246, 65, 246, 10, 255, 255, 255, 255, 255, 13, 10, 13, 0, 0,
+        ];
+        let _ = parse(CERT);
     }
 }

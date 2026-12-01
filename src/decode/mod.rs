@@ -376,8 +376,8 @@ pub fn decode_packet(p: &ParsedPacket, infl: Inflater) -> Vec<Section> {
             return vec![Section::new("DNS", m.describe())];
         }
     }
-    let lan_decoders: [(&str, fn(&[u8]) -> Option<lan::Decoded>); 4] =
-        [("dhcp", lan::dhcp), ("ntp", lan::ntp), ("ssdp", lan::ssdp), ("nbns", lan::netbios_ns)];
+    type LanDecoder = (&'static str, fn(&[u8]) -> Option<lan::Decoded>);
+    let lan_decoders: [LanDecoder; 4] = [("dhcp", lan::dhcp), ("ntp", lan::ntp), ("ssdp", lan::ssdp), ("nbns", lan::netbios_ns)];
     for (proto, f) in lan_decoders {
         if p.has_proto(proto) {
             if let Some(d) = f(pl) {
@@ -479,7 +479,7 @@ pub fn decode_stream(s: &Stream, infl: Inflater) -> Vec<Section> {
         let mut finals: Vec<&http::Message> = Vec::new();
         let mut interim: Vec<&http::Message> = Vec::new();
         for r in &resps {
-            if r.status().map_or(false, |c| (100..200).contains(&c) && c != 101) {
+            if r.status().is_some_and(|c| (100..200).contains(&c) && c != 101) {
                 interim.push(r);
             } else {
                 finals.push(r);

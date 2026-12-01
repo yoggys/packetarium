@@ -276,6 +276,9 @@ fn to_message(headers: Vec<(String, String)>, is_request: bool) -> Message {
     Message { first_line, headers: hs, body: Vec::new(), complete: false, is_request, chunked: false }
 }
 
+/// A header block being collected: (stream, fragment, end_stream, promised stream, offset).
+type PendingBlock = (u32, Vec<u8>, bool, Option<u32>, usize);
+
 /// Decode both directions into exchanges, ordered by stream id. Also returns a
 /// short description of connection-level frames.
 pub fn exchanges(client: &[u8], server: &[u8]) -> (Vec<Exchange>, String) {
@@ -283,7 +286,7 @@ pub fn exchanges(client: &[u8], server: &[u8]) -> (Vec<Exchange>, String) {
     let mut notes: Vec<String> = Vec::new();
     for (is_client, data) in [(true, client), (false, server)] {
         let mut hpack = Hpack::default();
-        let mut block: Option<(u32, Vec<u8>, bool, Option<u32>, usize)> = None; // (stream, fragment, end_stream, promised, offset)
+        let mut block: Option<PendingBlock> = None;
         let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
         for f in frames(data) {
             *counts.entry(frame_name(f.kind)).or_default() += 1;
