@@ -1,0 +1,35 @@
+# Tries the Linux packaging (scripts/linux-release.sh) when it changes, so a
+# broken .tar.gz or AppImage shows up before a release. The files can be
+# downloaded from the run to test them.
+name: Linux package
+
+on:
+  pull_request:
+    paths: ["scripts/linux-release.sh", ".github/workflows/linux-package.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    # Same runner as the release build.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y flex bison desktop-file-utils libgtk-3-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and package (.tar.gz and AppImage)
+        run: bash scripts/linux-release.sh packetarium-test-linux-x86_64
+      - name: The AppImage starts
+        run: |
+          chmod +x packetarium-test-linux-x86_64.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 ./packetarium-test-linux-x86_64.AppImage --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-package
+          path: |
+            packetarium-test-linux-x86_64.tar.gz
+            packetarium-test-linux-x86_64.AppImage

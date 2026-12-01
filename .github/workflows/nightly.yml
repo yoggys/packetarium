@@ -44,24 +44,22 @@ jobs:
           path: packetarium-nightly-windows-x64.exe
 
   linux:
-    runs-on: ubuntu-latest
+    # The oldest supported runner: the program then also runs on older distributions.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
       - name: System libraries
-        run: sudo apt-get update && sudo apt-get install -y libpcap-dev libgtk-3-dev libxkbcommon-dev
+        run: sudo apt-get update && sudo apt-get install -y flex bison desktop-file-utils libgtk-3-dev libxkbcommon-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build
-        run: cargo build --release
-      - name: Package
-        run: |
-          mkdir packetarium-nightly-linux-x86_64
-          cp target/release/packetarium README.md LICENSE packetarium-nightly-linux-x86_64/
-          tar czf packetarium-nightly-linux-x86_64.tar.gz packetarium-nightly-linux-x86_64
+      - name: Build and package (.tar.gz and AppImage)
+        run: bash scripts/linux-release.sh packetarium-nightly-linux-x86_64
       - uses: actions/upload-artifact@v7
         with:
           name: linux
-          path: packetarium-nightly-linux-x86_64.tar.gz
+          path: |
+            packetarium-nightly-linux-x86_64.tar.gz
+            packetarium-nightly-linux-x86_64.AppImage
 
   macos:
     runs-on: macos-latest
@@ -104,4 +102,5 @@ jobs:
           files: |
             packetarium-nightly-windows-x64.exe
             packetarium-nightly-linux-x86_64.tar.gz
+            packetarium-nightly-linux-x86_64.AppImage
             packetarium-nightly-macos-arm64.tar.gz
