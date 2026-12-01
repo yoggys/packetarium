@@ -6,6 +6,12 @@ pub fn low() -> bool {
     imp::low()
 }
 
+/// Memory this app is using now, in bytes (what it has allocated on Windows,
+/// what's in RAM elsewhere). None when the system doesn't say.
+pub fn app_usage() -> Option<u64> {
+    usage::current()
+}
+
 /// Windows and Linux: less than 10% of the memory is free (at most 1 GiB is
 /// asked for, at least 256 MiB). `status` gives total and available bytes.
 #[cfg(any(windows, target_os = "linux"))]
@@ -112,5 +118,87 @@ mod imp {
     /// Not checked on this system; the "Keep in memory" limit still applies.
     pub fn low() -> bool {
         false
+    }
+}
+
+#[cfg(windows)]
+mod usage {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(process: *mut c_void, counters: *mut ProcessMemoryCountersEx, size: u32) -> i32;
+    }
+
+    pub fn current() -> Option<u64> {
+        let mut c = ProcessMemoryCountersEx { cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32, ..Default::default() };
+        // SAFETY: `c` is a properly sized PROCESS_MEMORY_COUNTERS_EX with `cb` set.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0;
+        ok.then_some(c.private_usage as u64)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod usage {
+    pub fn current() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+        let kib: u64 = line["VmRSS:".len()..].trim().trim_end_matches("kB").trim().parse().ok()?;
+        Some(kib * 1024)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod usage {
+    /// mach_task_basic_info.
+    #[repr(C)]
+    #[derive(Default)]
+    struct TaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: [i32; 2],
+        system_time: [i32; 2],
+        policy: i32,
+        suspend_count: i32,
+    }
+
+    const MACH_TASK_BASIC_INFO: i32 = 20;
+
+    extern "C" {
+        static mach_task_self_: u32;
+        fn task_info(task: u32, flavor: i32, info: *mut TaskBasicInfo, count: *mut u32) -> i32;
+    }
+
+    pub fn current() -> Option<u64> {
+        let mut info = TaskBasicInfo::default();
+        let mut count = (std::mem::size_of::<TaskBasicInfo>() / 4) as u32;
+        // SAFETY: `info` is a mach_task_basic_info and `count` its size in 32-bit words.
+        let ok = unsafe { task_info(mach_task_self_, MACH_TASK_BASIC_INFO, &mut info, &mut count) } == 0;
+        ok.then_some(info.resident_size)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+mod usage {
+    pub fn current() -> Option<u64> {
+        None
     }
 }
