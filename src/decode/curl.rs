@@ -90,8 +90,9 @@ mod tests {
         let c = commands(req, b"", false, "10.0.0.1:80");
         assert_eq!(
             c,
-            vec!["curl http://example.com/api \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"a\":\"it'\\''s\"}'"
-                .to_string()]
+            vec![
+                "curl http://example.com/api \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"a\":\"it'\\''s\"}'".to_string()
+            ]
         );
     }
 
