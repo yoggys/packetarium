@@ -656,6 +656,8 @@ pub struct PacketariumApp {
     mem_trimmed: Option<Instant>,
     /// Report from a crash in the previous run, shown once at start.
     crash_report: Option<std::path::PathBuf>,
+    /// Asked from the Columns menu: forget the saved layout at the start of the next frame.
+    reset_layout: bool,
     /// Last settings written to disk, and when the current ones started to differ.
     saved_settings: Settings,
     settings_changed: Option<Instant>,
@@ -776,6 +778,7 @@ impl PacketariumApp {
             mem_checked: Instant::now(),
             mem_trimmed: None,
             crash_report: None,
+            reset_layout: false,
             saved_settings: Settings::default(),
             settings_changed: None,
             driver: if driver::available() { DriverSetup::Ready } else { DriverSetup::Missing },
@@ -1896,6 +1899,15 @@ impl PacketariumApp {
                                         self.columns.retain(|x| *x != c);
                                     }
                                 }
+                            }
+                            ui.separator();
+                            if ui
+                                .button("Reset layout")
+                                .on_hover_text("Put column widths, panel sizes and open sections back to how they were at first start")
+                                .clicked()
+                            {
+                                self.reset_layout = true;
+                                ui.close();
                             }
                         });
                         ui.checkbox(&mut self.autoscroll, "Follow new packets");
@@ -4775,6 +4787,11 @@ impl eframe::App for PacketariumApp {
         }
         if self.close_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if std::mem::take(&mut self.reset_layout) {
+            // Column widths, panel sizes and open sections live in the UI's own memory.
+            ctx.data_mut(|d| d.clear());
+            ctx.memory_mut(|m| m.reset_areas());
         }
         theme::paint_background(ctx);
         if !matches!(self.driver, DriverSetup::Ready) {
