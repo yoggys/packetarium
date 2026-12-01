@@ -339,6 +339,8 @@ struct ListScroll {
 
 struct PacketCache {
     idx: usize,
+    /// Decoded layers: packets are stored without them (see `packet::parse_summary`).
+    layers: Vec<Layer>,
     text: String,
     decoded: Vec<Section>,
     spans: Vec<Span>,
@@ -1265,16 +1267,6 @@ impl PacketariumApp {
                 }
             }
         }
-        if p.process.is_some() || p.tcp_note.is_some() {
-            let mut l = Layer::new("Analysis");
-            if let Some(n) = &p.process {
-                l.add("Program", n.to_string());
-            }
-            if let Some(n) = p.tcp_note {
-                l.add("TCP", n);
-            }
-            p.layers.push(l);
-        }
         for (ip, name) in &p.learned_names {
             if self.names.entry(*ip).or_default().insert(name.clone()) {
                 self.names_dirty = true;
@@ -1330,7 +1322,6 @@ impl PacketariumApp {
                     p.info = rest.to_string();
                 }
             }
-            p.layers.retain(|l| l.name != "Analysis");
             self.ingest(p);
         }
     }
@@ -3234,8 +3225,9 @@ impl PacketariumApp {
             return;
         }
         let p = &self.packets[idx];
+        let layers = crate::packet::layers(p);
         let mut spans: Vec<Span> = Vec::new();
-        for (i, l) in p.layers.iter().filter(|l| l.range.is_some()).enumerate() {
+        for (i, l) in layers.iter().filter(|l| l.range.is_some()).enumerate() {
             if let Some(r) = &l.range {
                 spans.push(Span { range: r.clone(), color: theme::LAYER_COLORS[i % theme::LAYER_COLORS.len()], label: l.name.clone() });
             }
@@ -3245,7 +3237,7 @@ impl PacketariumApp {
             spans.push(Span { range: pr, color: theme::TEXT, label: "Payload".into() });
         }
         self.packet_cache =
-            Some(PacketCache { idx, text: decode::text_view(p.payload()), decoded: decode::decode_packet(p, inflate), spans });
+            Some(PacketCache { idx, layers, text: decode::text_view(p.payload()), decoded: decode::decode_packet(p, inflate), spans });
     }
 
     fn packet_detail(&mut self, ui: &mut egui::Ui) {
@@ -3281,7 +3273,7 @@ impl PacketariumApp {
                     PacketTab::Hex => decode::hexdump(&p.data, usize::MAX),
                     PacketTab::Text => c.text.clone(),
                     PacketTab::Decoded => sections_text(&c.decoded),
-                    PacketTab::Layers => layers_text(p),
+                    PacketTab::Layers => layers_text(&c.layers),
                 });
             }
         });
@@ -3299,7 +3291,7 @@ impl PacketariumApp {
             tab => {
                 egui::ScrollArea::both().id_salt("packet_detail_scroll").auto_shrink([false, false]).show(ui, |ui| match tab {
                     PacketTab::Layers => {
-                        for (i, l) in p.layers.iter().enumerate() {
+                        for (i, l) in cache.layers.iter().enumerate() {
                             let color = cache.spans.iter().find(|s| s.label == l.name).map_or(theme::TEXT, |s| s.color);
                             egui::CollapsingHeader::new(RichText::new(&l.name).strong().color(color))
                                 .id_salt(("layer", i))
@@ -4614,9 +4606,9 @@ fn messages_text(c: &MsgCache) -> String {
     out
 }
 
-fn layers_text(p: &ParsedPacket) -> String {
+fn layers_text(layers: &[Layer]) -> String {
     let mut s = String::new();
-    for l in &p.layers {
+    for l in layers {
         s.push_str(&l.name);
         s.push('\n');
         for (k, v) in &l.fields {

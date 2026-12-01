@@ -118,8 +118,7 @@ pub fn packets_csv<'a>(packets: impl Iterator<Item = &'a ParsedPacket>, first_ts
 pub fn packets_json<'a>(packets: impl Iterator<Item = &'a ParsedPacket>, first_ts: f64, name: &dyn Fn(Option<IpAddr>) -> String) -> String {
     let mut items = Vec::new();
     for p in packets {
-        let layers: Vec<String> = p
-            .layers
+        let layers: Vec<String> = crate::packet::layers(p)
             .iter()
             .map(|l| {
                 let fields: Vec<String> = l.fields.iter().map(|(k, v)| format!("{}:{}", json_str(k), json_str(v))).collect();

@@ -156,7 +156,7 @@ fn run<T: pcap::Activated + ?Sized>(mut cap: pcap::Capture<T>, linktype: i32, st
         match cap.next_packet() {
             Ok(p) => {
                 let ts = p.header.ts.tv_sec as f64 + p.header.ts.tv_usec as f64 / 1_000_000.0;
-                let parsed = packet::parse(linktype, ts, p.header.len, p.data.to_vec());
+                let parsed = packet::parse_summary(linktype, ts, p.header.len, p.data.to_vec());
                 if tx.send(CaptureEvent::Packet(parsed)).is_err() {
                     break;
                 }
