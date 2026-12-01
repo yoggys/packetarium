@@ -50,6 +50,10 @@ pub const APP_NAME: &str = "Packetarium";
 pub const APP_ID: &str = "dev.packetarium.Packetarium";
 
 fn main() -> Result<(), eframe::Error> {
+    if std::env::args().skip(1).any(|a| a == "--version" || a == "-V") {
+        println!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     crash::install();
     driver::use_driver_dlls();
     let args: Vec<String> = std::env::args().skip(1).collect();

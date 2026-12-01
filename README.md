@@ -70,7 +70,7 @@ The executable isn't code-signed, so Windows may show a SmartScreen warning ("Wi
 
 Each release also has:
 
-- **Linux** (`…-linux-x86_64.tar.gz`): needs the system packet-capture library and GTK 3, see [Linux](#linux).
+- **Linux**: an AppImage (`…-linux-x86_64.AppImage`, one file: make it executable and start it) or a plain program (`…-linux-x86_64.tar.gz`). Both include the packet-capture library and only need GTK 3, which desktop systems have. Capturing needs extra rights, see [Linux](#linux).
 - **macOS** on Apple silicon (`…-macos-arm64.tar.gz`): not notarized, so macOS blocks the first start. Allow it under System Settings → Privacy & Security → **Open Anyway**, or run `xattr -d com.apple.quarantine packetarium`. Capturing needs `sudo`, see [macOS](#macos).
 
 ## Getting started
@@ -106,7 +106,15 @@ It installs the packet-capture and GTK 3 development packages (apt, dnf, pacman 
 ./target/release/packetarium
 ```
 
-Capture rights are lost when the binary is rebuilt; run the script again, or `sudo setcap cap_net_raw,cap_net_admin=eip target/release/packetarium`. The release download (`…-linux-x86_64.tar.gz`) needs the runtime libraries: `libpcap` and GTK 3 (e.g. `sudo apt install libpcap0.8 libgtk-3-0`).
+Capture rights are lost when the binary is rebuilt; run the script again, or `sudo setcap cap_net_raw,cap_net_admin=eip target/release/packetarium`.
+
+The release downloads need only GTK 3 (`sudo apt install libgtk-3-0` if it's missing). Opening capture files works right away; for live capture, give the program capture rights once. With the `.tar.gz`, run the `setcap` command above on the extracted `packetarium`. An AppImage can't keep capture rights itself, so unpack it once and start it from there:
+
+```bash
+./packetarium-…-linux-x86_64.AppImage --appimage-extract    # creates squashfs-root/
+sudo setcap cap_net_raw,cap_net_admin=eip squashfs-root/usr/bin/packetarium
+squashfs-root/AppRun
+```
 
 ### macOS
 
