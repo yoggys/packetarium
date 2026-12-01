@@ -339,7 +339,7 @@ struct ListScroll {
 
 struct PacketCache {
     idx: usize,
-    /// Decoded layers: packets are stored without them (see `packet::parse_summary`).
+    /// Decoded layers: packets are stored without them (see `packet::parse_with_layers`).
     layers: Vec<Layer>,
     text: String,
     decoded: Vec<Section>,
@@ -1267,8 +1267,9 @@ impl PacketariumApp {
                 }
             }
         }
-        for (ip, name) in &p.learned_names {
-            if self.names.entry(*ip).or_default().insert(name.clone()) {
+        // Only needed here: hand them to the name table and free them.
+        for (ip, name) in p.learned.take().map(|b| *b).unwrap_or_default() {
+            if self.names.entry(ip).or_default().insert(name) {
                 self.names_dirty = true;
             }
         }
