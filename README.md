@@ -42,7 +42,7 @@ follow conversations and read the data inside them.
 - **Binary formats** – Protobuf (without a schema), MessagePack, CBOR, BSON, gzip / zlib and base64 inside messages and packets are recognised and shown as a JSON tree.
 - **Programs** – during a live capture each connection is matched to the program that owns it (Windows and Linux): a *Program* column, `process == game.exe` filters and a per-program overview.
 - **TCP health** – retransmissions, out-of-order segments, duplicate ACKs, zero windows, resets and missing data are flagged on packets (filter with `tcp.problem` or `retransmission`), and each stream shows connect time, round-trip times and a traffic graph.
-- **Find** – Ctrl+F searches packet bytes and Info text (or stream data) for text, hex bytes or a regular expression; F3 / Shift+F3 jump between matches, highlighted in the hex view.
+- **Find** – Ctrl+F searches packet bytes and Info text (or stream data, decrypted when it was) for text, hex bytes or a regular expression. Every match is highlighted: in the packet's hex view, and in a stream's Conversation and Hex tabs, where F3 / Shift+F3 step through the matches one by one and then on to the next matching stream (a match past the part of a long conversation shown as text opens in the Hex tab).
 - **Overview** – totals, protocol mix, top hosts, biggest conversations and traffic over time; click anything to filter by it.
 - **Hex inspector** – offset / hex / ASCII columns, bytes coloured by protocol layer or message field, and hover details showing 16/32/64-bit integers and floats in both byte orders.
 - **Hostnames everywhere** – names are learned from DNS answers, TLS server names and HTTP `Host` headers, so `host == example.com` works even though packets only carry addresses.

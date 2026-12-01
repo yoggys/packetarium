@@ -87,6 +87,7 @@ fn paint_row(
     color_of: &dyn Fn(usize) -> Color32,
     hovered: Option<usize>,
     hl: Option<&Range<usize>>,
+    mark: &dyn Fn(usize) -> Option<bool>,
 ) -> Option<usize> {
     let p = ui.painter();
     let f = font();
@@ -116,6 +117,13 @@ fn paint_row(
             }
         }
         let base = color_of(i);
+        // Find matches: the current one solid (with dark text below), others tinted.
+        let marked = mark(i);
+        if let Some(current) = marked {
+            let fill = if current { theme::WARN } else { with_alpha(theme::WARN, 90) };
+            p.rect_filled(hex_cell, CornerRadius::ZERO, fill);
+            p.rect_filled(asc_cell, CornerRadius::ZERO, fill);
+        }
         if hl.is_some_and(|r| r.contains(&i)) {
             p.rect_filled(hex_cell, CornerRadius::ZERO, with_alpha(base, 34));
             p.rect_filled(asc_cell, CornerRadius::ZERO, with_alpha(base, 34));
@@ -127,6 +135,8 @@ fn paint_row(
         }
         let col = if is_hover {
             Color32::WHITE
+        } else if marked == Some(true) {
+            theme::BG
         } else if b == 0 {
             base.gamma_multiply(0.4)
         } else {
@@ -142,6 +152,8 @@ fn paint_row(
             f.clone(),
             if is_hover {
                 Color32::WHITE
+            } else if marked == Some(true) {
+                theme::BG
             } else if printable {
                 base
             } else {
@@ -212,7 +224,8 @@ fn legend(ui: &mut egui::Ui, spans: &[Span]) {
 }
 
 /// Hex view of one buffer with optional coloured spans (later spans win).
-pub fn hex_view(ui: &mut egui::Ui, id: egui::Id, data: &[u8], spans: &[Span]) {
+/// `scroll_to`: a byte offset to bring into view (once, e.g. a Find match).
+pub fn hex_view(ui: &mut egui::Ui, id: egui::Id, data: &[u8], spans: &[Span], scroll_to: Option<usize>) {
     legend(ui, spans);
     let g = geo(ui);
     let hover_id = id.with("hover");
@@ -226,12 +239,17 @@ pub fn hex_view(ui: &mut egui::Ui, id: egui::Id, data: &[u8], spans: &[Span]) {
         ui.spacing_mut().item_spacing.y = 0.0;
         column_header(ui, &g);
         let rows = data.len().div_ceil(16);
-        egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).show_rows(ui, g.rh, rows, |ui, range| {
+        let mut area = egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]);
+        if let Some(off) = scroll_to {
+            area = area.vertical_scroll_offset((off / 16).saturating_sub(4) as f32 * g.rh);
+        }
+        area.show_rows(ui, g.rh, rows, |ui, range| {
             for r in range {
                 let (rect, resp) = ui.allocate_exact_size(vec2(g.width, g.rh), Sense::hover());
                 let start = r * 16;
                 let bytes = &data[start..(start + 16).min(data.len())];
-                if let Some(h) = paint_row(ui, &g, rect, resp.hover_pos(), start, bytes, start, &color_of, hovered, hl.as_ref()) {
+                if let Some(h) = paint_row(ui, &g, rect, resp.hover_pos(), start, bytes, start, &color_of, hovered, hl.as_ref(), &|_| None)
+                {
                     new_hover = Some(h);
                     let label = span_of(h).map(|s| s.label.clone());
                     resp.on_hover_ui_at_pointer(|ui| byte_tooltip(ui, data, h, h, label.as_deref()));
@@ -275,7 +293,10 @@ pub fn stream_rows(chunks: &[Chunk]) -> (Vec<StreamRow>, Vec<usize>, Vec<usize>)
     (rows, base, dir_off)
 }
 
-/// Hex view of a whole conversation, coloured by direction.
+/// Hex view of a whole conversation, coloured by direction. `marks`: Find
+/// matches as global byte ranges in order (true for the current one);
+/// `scroll_to_row`: a row to bring into view once.
+#[allow(clippy::too_many_arguments)]
 pub fn stream_hex(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -284,6 +305,8 @@ pub fn stream_hex(
     base: &[usize],
     dir_off: &[usize],
     header: &dyn Fn(usize) -> String,
+    marks: &[(Range<usize>, bool)],
+    scroll_to_row: Option<usize>,
 ) {
     let g = geo(ui);
     let hover_id = id.with("hover");
@@ -302,11 +325,19 @@ pub fn stream_hex(
         let c = chunk_of(h);
         base[c]..base[c] + chunks[c].data.len()
     });
+    let mark = |i: usize| {
+        let k = marks.partition_point(|(r, _)| r.end <= i);
+        marks.get(k).filter(|(r, _)| r.start <= i).map(|(_, current)| *current)
+    };
 
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         column_header(ui, &g);
-        egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).show_rows(ui, g.rh, rows.len(), |ui, range| {
+        let mut area = egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]);
+        if let Some(row) = scroll_to_row {
+            area = area.vertical_scroll_offset(row.saturating_sub(4) as f32 * g.rh);
+        }
+        area.show_rows(ui, g.rh, rows.len(), |ui, range| {
             for r in range {
                 let (rect, resp) = ui.allocate_exact_size(vec2(g.width.max(ui.available_width()), g.rh), Sense::hover());
                 match rows[r] {
@@ -327,9 +358,19 @@ pub fn stream_hex(
                         let c = &chunks[chunk];
                         let bytes = &c.data[off..(off + 16).min(c.data.len())];
                         let abs = base[chunk] + off;
-                        if let Some(h) =
-                            paint_row(ui, &g, rect, resp.hover_pos(), dir_off[chunk] + off, bytes, abs, &color_of, hovered, hl.as_ref())
-                        {
+                        if let Some(h) = paint_row(
+                            ui,
+                            &g,
+                            rect,
+                            resp.hover_pos(),
+                            dir_off[chunk] + off,
+                            bytes,
+                            abs,
+                            &color_of,
+                            hovered,
+                            hl.as_ref(),
+                            &mark,
+                        ) {
                             new_hover = Some(h);
                             let local = h - base[chunk];
                             let label = if c.from_client { "client → server" } else { "server → client" };

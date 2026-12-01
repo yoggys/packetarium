@@ -37,6 +37,9 @@ use crate::titlebar;
 
 /// Max bytes rendered in the conversation view (Copy and Save give everything).
 const CONVERSATION_DISPLAY_LIMIT: usize = 512 * 1024;
+/// Most Find matches highlighted in one stream, and in one packet.
+const MAX_STREAM_HITS: usize = 10_000;
+const MAX_PACKET_HITS: usize = 1_000;
 /// Max bytes shown in a message's Text tab.
 const MESSAGE_TEXT_LIMIT: usize = 256 * 1024;
 /// Events taken from the capture channel per frame (keeps the UI responsive).
@@ -302,11 +305,37 @@ struct Find {
     results: Vec<usize>,
     current: Option<usize>,
     error: Option<String>,
-    /// What the results were computed for: (text, mode, case, tab, filter generation, packet count).
-    key: Option<(String, search::Mode, bool, Tab, u64, usize)>,
-    /// Highlight for the selected packet: (packet index, byte range).
-    hit: Option<(usize, std::ops::Range<usize>)>,
+    /// What the results were computed for: (text, mode, case, tab, filter generation,
+    /// packet or stream count, decrypted streams).
+    key: Option<(String, search::Mode, bool, Tab, u64, usize, usize)>,
+    /// The compiled pattern, while the text is valid.
+    pattern: Option<Pattern>,
+    /// Every match in the selected stream (Streams tab).
+    stream_hits: Option<StreamHits>,
+    /// The current match among `stream_hits`.
+    hit_index: Option<usize>,
+    /// Frames left to bring the current stream match into view. A scroll offset
+    /// is limited by the content size of the frame before, which a view that was
+    /// just opened or rebuilt doesn't have yet, so it's applied twice.
+    scroll_frames: u8,
+    /// After jumping to a packet: (packet index, byte offset of its first match, frames left).
+    packet_scroll: Option<(usize, usize, u8)>,
+    /// The Find box had the cursor; it keeps it until you click elsewhere, press Tab or Escape.
+    keep_focus: bool,
+    /// Changes whenever the highlighted matches change (cached stream views rebuild).
+    stamp: u64,
+    /// When the text was last edited: the search runs once typing pauses.
+    edited: Option<Instant>,
     focus: bool,
+}
+
+/// Every Find match in one stream's data (its decrypted copy when there is one).
+struct StreamHits {
+    sid: usize,
+    version: u64,
+    at: Instant,
+    /// (chunk index, byte range in the chunk), in order.
+    hits: Vec<(usize, std::ops::Range<usize>)>,
 }
 
 impl Default for Find {
@@ -320,7 +349,14 @@ impl Default for Find {
             current: None,
             error: None,
             key: None,
-            hit: None,
+            pattern: None,
+            stream_hits: None,
+            hit_index: None,
+            scroll_frames: 0,
+            packet_scroll: None,
+            keep_focus: false,
+            stamp: 0,
+            edited: None,
             focus: false,
         }
     }
@@ -365,6 +401,9 @@ struct StreamCache {
     galley: Option<Arc<Galley>>,
     decoded: Vec<Section>,
     built_at: Instant,
+    /// `Find::stamp` the highlights were drawn for, and how far down the text the current match's row starts.
+    find_stamp: u64,
+    hit_y: Option<f32>,
 }
 
 struct MsgCache {
@@ -1103,7 +1142,9 @@ impl PacketariumApp {
         self.find.results.clear();
         self.find.current = None;
         self.find.key = None;
-        self.find.hit = None;
+        self.find.stream_hits = None;
+        self.find.hit_index = None;
+        self.find.packet_scroll = None;
         self.stream_spark = None;
     }
 
@@ -1398,7 +1439,9 @@ impl PacketariumApp {
         self.find.results.clear();
         self.find.current = None;
         self.find.key = None;
-        self.find.hit = None;
+        self.find.stream_hits = None;
+        self.find.hit_index = None;
+        self.find.packet_scroll = None;
     }
 
     // ───────────────────────────── filtering ─────────────────────────────
@@ -3422,16 +3465,39 @@ impl PacketariumApp {
             }
         });
         ui.separator();
+        let scroll = match self.find.packet_scroll {
+            Some((i, off, frames)) if i == idx => {
+                self.find.packet_scroll = (frames > 1).then_some((i, off, frames - 1));
+                if frames > 1 {
+                    ui.ctx().request_repaint();
+                }
+                Some(off)
+            }
+            _ => {
+                self.find.packet_scroll = None;
+                None
+            }
+        };
         let cache = self.packet_cache.as_ref().expect("cache built above");
         match self.packet_tab {
-            PacketTab::Hex => match self.find.hit.as_ref().filter(|(i, _)| *i == idx) {
-                Some((_, r)) => {
+            PacketTab::Hex => {
+                // Every Find match in this packet, while Find is open.
+                let matches = self
+                    .find
+                    .pattern
+                    .as_ref()
+                    .filter(|_| self.find.open)
+                    .map(|pat| search::all(&p.data, pat, MAX_PACKET_HITS))
+                    .unwrap_or_default();
+                let id = egui::Id::unique(("pkt_hex", idx));
+                if matches.is_empty() {
+                    hexview::hex_view(ui, id, &p.data, &cache.spans, scroll);
+                } else {
                     let mut spans = cache.spans.clone();
-                    spans.push(Span { range: r.clone(), color: theme::WARN, label: "search match".into() });
-                    hexview::hex_view(ui, egui::Id::unique(("pkt_hex", idx)), &p.data, &spans);
+                    spans.extend(matches.into_iter().map(|range| Span { range, color: theme::WARN, label: "search match".into() }));
+                    hexview::hex_view(ui, id, &p.data, &spans, scroll);
                 }
-                None => hexview::hex_view(ui, egui::Id::unique(("pkt_hex", idx)), &p.data, &cache.spans),
-            },
+            }
             tab => {
                 egui::ScrollArea::both().id_salt("packet_detail_scroll").auto_shrink([false, false]).show(ui, |ui| match tab {
                     PacketTab::Layers => {
@@ -3782,6 +3848,7 @@ impl PacketariumApp {
             let edit = egui::TextEdit::singleline(&mut self.find.text)
                 .id(egui::Id::unique(FIND_ID))
                 .hint_text(match self.find.mode {
+                    search::Mode::Text if self.tab == Tab::Streams => "text to find in the conversations",
                     search::Mode::Text => "text to find in packet bytes and the Info column",
                     search::Mode::Hex => "hex bytes, e.g. 16 03 01",
                     search::Mode::Regex => "regular expression, e.g. token=[a-f0-9]+",
@@ -3789,8 +3856,26 @@ impl PacketariumApp {
                 .font(egui::TextStyle::Monospace)
                 .desired_width((ui.available_width() * 0.4).clamp(200.0, 520.0));
             let r = ui.add(edit);
+            if r.changed() {
+                self.find.edited = Some(Instant::now());
+            }
             if std::mem::take(&mut self.find.focus) {
                 r.request_focus();
+            }
+            // Keep the cursor in the box until you click elsewhere, press Tab or Escape:
+            // views refreshing around it mustn't take it (Ctrl+A would then select the conversation).
+            if r.has_focus() {
+                self.find.keep_focus = true;
+            } else if self.find.keep_focus {
+                let left = ui.memory(|m| m.focused().is_some())
+                    || ui.input(|i| {
+                        i.pointer.any_pressed() || i.pointer.any_down() || i.pointer.any_released() || i.key_pressed(egui::Key::Escape)
+                    });
+                if left {
+                    self.find.keep_focus = false;
+                } else {
+                    r.request_focus();
+                }
             }
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 go = Some(if ui.input(|i| i.modifiers.shift) { -1 } else { 1 });
@@ -3813,8 +3898,18 @@ impl PacketariumApp {
             if ui.add(IconButton::new(Icon::Right, "")).on_hover_text("Next match (F3, Enter)").clicked() {
                 go = Some(1);
             }
-            self.refresh_find();
+            // Search once typing pauses, not on every key (Enter and F3 search right away).
+            match self.find.edited {
+                Some(t) if t.elapsed() < LIVE_FILTER_DELAY => ui.ctx().request_repaint_after(LIVE_FILTER_DELAY.saturating_sub(t.elapsed())),
+                _ => {
+                    self.find.edited = None;
+                    self.refresh_find();
+                }
+            }
             match (&self.find.error, self.find.results.len()) {
+                _ if self.find.edited.is_some() && !self.find.text.is_empty() => {
+                    ui.label(RichText::new("searching…").color(theme::WEAK));
+                }
                 (Some(e), _) => {
                     ui.label(RichText::new(e.as_str()).color(theme::BAD).small());
                 }
@@ -3824,7 +3919,19 @@ impl PacketariumApp {
                 (None, n) if n > 0 => {
                     let what = if self.tab == Tab::Streams { "streams" } else { "packets" };
                     let pos = self.find.current.map_or(String::new(), |c| format!("{} of ", c + 1));
-                    ui.label(RichText::new(format!("{pos}{n} {what}")).color(theme::TEXT));
+                    let mut label = format!("{pos}{n} {what}");
+                    // Matches inside the selected stream.
+                    let here = self
+                        .find
+                        .stream_hits
+                        .as_ref()
+                        .filter(|h| self.tab == Tab::Streams && Some(h.sid) == self.selected_stream && !h.hits.is_empty());
+                    if let Some(h) = here {
+                        let count = if h.hits.len() >= MAX_STREAM_HITS { format!("{MAX_STREAM_HITS}+") } else { h.hits.len().to_string() };
+                        let at = self.find.hit_index.map_or(String::new(), |i| format!("{} of ", i + 1));
+                        label.push_str(&format!(" · match {at}{count} in this stream"));
+                    }
+                    ui.label(RichText::new(label).color(theme::TEXT));
                 }
                 _ => {}
             }
@@ -3839,7 +3946,11 @@ impl PacketariumApp {
         }
         if close {
             self.find.open = false;
-            self.find.hit = None;
+            self.find.keep_focus = false;
+            self.find.stream_hits = None;
+            self.find.hit_index = None;
+            self.find.packet_scroll = None;
+            self.find.stamp += 1;
         }
     }
 
@@ -3852,6 +3963,7 @@ impl PacketariumApp {
             self.tab,
             self.filter_gen,
             if self.tab == Tab::Streams { self.visible_streams.len() } else { self.filtered.len() },
+            self.decrypted.len(),
         );
         if self.find.key.as_ref() == Some(&key) {
             return;
@@ -3862,10 +3974,19 @@ impl PacketariumApp {
         if only_grew && self.capture.is_some() && self.find.key.as_ref().is_some_and(|k| key.5 < k.5 + 2000) {
             return;
         }
+        // A new search starts over; the same search over changed data (more
+        // packets, another filter, newly decrypted streams) keeps its place.
+        let new_search = self.find.key.as_ref().is_none_or(|k| k.0 != key.0 || k.1 != key.1 || k.2 != key.2);
         self.find.key = Some(key);
         self.find.error = None;
         self.find.results.clear();
         self.find.current = None;
+        if new_search {
+            self.find.pattern = None;
+            self.find.stream_hits = None;
+            self.find.hit_index = None;
+            self.find.stamp += 1;
+        }
         if self.find.text.is_empty() {
             return;
         }
@@ -3886,24 +4007,52 @@ impl PacketariumApp {
             }
         };
         self.find.results = if self.tab == Tab::Streams {
-            self.visible_streams.iter().copied().filter(|&sid| search::stream(&self.streams.streams[sid], &pattern).is_some()).collect()
+            // Conversations already decrypted are searched as plain text.
+            self.visible_streams
+                .iter()
+                .copied()
+                .filter(|&sid| search::stream(view_stream(&self.streams, &self.decrypted, sid), &pattern).is_some())
+                .collect()
         } else {
             self.filtered.iter().copied().filter(|&i| search::packet(&self.packets[i], &pattern).is_some()).collect()
         };
         // Keep the selection's position when it still matches.
         let sel = if self.tab == Tab::Streams { self.selected_stream } else { self.selected_packet };
         self.find.current = sel.and_then(|s| self.find.results.iter().position(|&r| r == s));
+        self.find.pattern = Some(pattern);
     }
 
-    /// Move to the next (+1) or previous (-1) match and select it.
+    /// Move to the next (+1) or previous (-1) match and select it. In the
+    /// Streams tab this steps through the matches inside the selected stream
+    /// first, then on to the next matching stream.
     fn find_go(&mut self, delta: isize) {
         if self.tab == Tab::Overview {
             self.tab = Tab::Packets;
         }
+        self.find.edited = None;
         self.refresh_find();
         let n = self.find.results.len();
         if n == 0 {
             return;
+        }
+        if self.tab == Tab::Streams {
+            if let Some(sid) = self.selected_stream.filter(|s| self.find.results.contains(s)) {
+                // Step on from a match already shown; matches found just now start at the first.
+                let shown = self.find.stream_hits.as_ref().is_some_and(|h| h.sid == sid);
+                self.ensure_decrypted(sid);
+                self.ensure_stream_hits(sid);
+                let m = self.find.stream_hits.as_ref().map_or(0, |h| h.hits.len()) as isize;
+                let from = if shown { self.find.hit_index } else { None };
+                let next = match from {
+                    Some(i) => i as isize + delta,
+                    None if delta < 0 => m - 1,
+                    None => 0,
+                };
+                if (0..m).contains(&next) {
+                    self.show_stream_hit(next as usize);
+                    return;
+                }
+            }
         }
         let cur = match self.find.current {
             Some(c) => (c as isize + delta).rem_euclid(n as isize) as usize,
@@ -3915,24 +4064,77 @@ impl PacketariumApp {
         if self.tab == Tab::Streams {
             self.select_stream(target);
             self.scroll_stream_row = self.visible_streams.iter().position(|&s| s == target);
+            self.ensure_decrypted(target);
+            self.ensure_stream_hits(target);
+            match self.find.stream_hits.as_ref().map_or(0, |h| h.hits.len()) {
+                0 => self.find.hit_index = None,
+                m => self.show_stream_hit(if delta < 0 { m - 1 } else { 0 }),
+            }
         } else {
             self.selected_packet = Some(target);
             self.autoscroll = false;
             self.scroll_packet_row = self.filtered.binary_search(&target).ok();
-            // Show where it matched.
-            let pattern = match self.find.mode {
-                search::Mode::Regex => regex::bytes::RegexBuilder::new(&self.find.text)
-                    .case_insensitive(!self.find.case_sensitive)
-                    .build()
-                    .ok()
-                    .map(|re| Pattern::Regex(Box::new(move |h: &[u8]| re.find(h).map(|m| m.start()..m.end())))),
-                m => Pattern::new(m, &self.find.text, self.find.case_sensitive).ok(),
-            };
-            self.find.hit = None;
-            if let Some(PacketHit::Bytes(r)) = pattern.and_then(|pat| search::packet(&self.packets[target], &pat)) {
-                self.find.hit = Some((target, r));
+            // Show where it matched: the Hex tab, scrolled to the first match.
+            self.find.packet_scroll = None;
+            let hit = self.find.pattern.as_ref().and_then(|pat| search::packet(&self.packets[target], pat));
+            if let Some(PacketHit::Bytes(r)) = hit {
+                self.find.packet_scroll = Some((target, r.start, 2));
                 self.packet_tab = PacketTab::Hex;
             }
+        }
+    }
+
+    /// Whether to scroll to the current stream match this frame (and ask for the next frame while one is left).
+    fn take_scroll_frame(&mut self, ctx: &egui::Context) -> bool {
+        if self.find.scroll_frames == 0 {
+            return false;
+        }
+        self.find.scroll_frames -= 1;
+        if self.find.scroll_frames > 0 {
+            ctx.request_repaint();
+        }
+        true
+    }
+
+    /// Make stream match `i` the current one, in the Conversation (or Hex) tab, scrolled into view.
+    fn show_stream_hit(&mut self, i: usize) {
+        self.find.hit_index = Some(i);
+        self.find.scroll_frames = 2;
+        self.find.stamp += 1;
+        if matches!(self.stream_tab, StreamTab::Decoded | StreamTab::Messages) {
+            self.stream_tab = StreamTab::Conversation;
+        }
+    }
+
+    /// Every match of the Find pattern in stream `sid` (its decrypted copy when there is one).
+    fn ensure_stream_hits(&mut self, sid: usize) {
+        let s = view_stream(&self.streams, &self.decrypted, sid);
+        let Some(pat) = self.find.pattern.as_ref().filter(|_| self.find.open) else {
+            if self.find.stream_hits.take().is_some() {
+                self.find.hit_index = None;
+                self.find.stamp += 1;
+            }
+            return;
+        };
+        if let Some(h) = self.find.stream_hits.as_ref().filter(|h| h.sid == sid) {
+            // While capturing, the stream grows every frame: search it again at most once a second.
+            if h.version == s.version || (self.capture.is_some() && h.at.elapsed() < Duration::from_secs(1)) {
+                return;
+            }
+        }
+        let hits = search::stream_hits(s, pat, MAX_STREAM_HITS);
+        if self.find.stream_hits.as_ref().is_none_or(|h| h.sid != sid) {
+            self.find.hit_index = None;
+        } else if let Some(i) = self.find.hit_index {
+            // The stream grew or was decrypted: keep the position while it still exists.
+            self.find.hit_index = (i < hits.len()).then_some(i);
+        }
+        let first = self.find.hit_index.is_none() && !hits.is_empty();
+        self.find.stream_hits = Some(StreamHits { sid, version: s.version, at: Instant::now(), hits });
+        self.find.stamp += 1;
+        if first {
+            // Like a browser's find: the first match becomes current and is shown.
+            self.show_stream_hit(0);
         }
     }
 
@@ -3940,18 +4142,29 @@ impl PacketariumApp {
         let s = view_stream(&self.streams, &self.decrypted, sid);
         let w = width as u32;
         if let Some(c) = &self.stream_cache {
-            let same = c.sid == sid && c.tab == self.stream_tab && c.width == w && c.compact == self.compact_binary;
+            let same = c.sid == sid
+                && c.tab == self.stream_tab
+                && c.width == w
+                && c.compact == self.compact_binary
+                && (self.stream_tab == StreamTab::Decoded || c.find_stamp == self.find.stamp);
             let fresh = c.version == s.version || (self.capture.is_some() && c.built_at.elapsed() < Duration::from_millis(500));
             if same && fresh {
                 return;
             }
         }
         let first_ts = self.first_ts.unwrap_or(s.first_ts);
-        let (galley, decoded) = match self.stream_tab {
-            StreamTab::Decoded => (None, decode::decode_stream(s, inflate)),
+        let (galley, decoded, hit_y) = match self.stream_tab {
+            StreamTab::Decoded => (None, decode::decode_stream(s, inflate), None),
             _ => {
-                let job = conversation_job(s, self.compact_binary, first_ts, width);
-                (Some(ui.ctx().fonts_mut(|f| f.layout_job(job))), Vec::new())
+                let hits = self.find.stream_hits.as_ref().filter(|h| h.sid == sid).map_or(&[][..], |h| h.hits.as_slice());
+                let (job, before) = conversation_job(s, self.compact_binary, first_ts, width, hits, self.find.hit_index);
+                // Where the current match is: lay out the text before it and measure.
+                // (Counting characters isn't exact: text shaping can turn one character into several glyphs.)
+                let hit_y = before.map(|b| {
+                    let g = ui.ctx().fonts_mut(|f| f.layout_job(b));
+                    g.rows.last().map_or(0.0, |r| if r.ends_with_newline { r.max_y() } else { r.min_y() })
+                });
+                (Some(ui.ctx().fonts_mut(|f| f.layout_job(job))), Vec::new(), hit_y)
             }
         };
         self.stream_cache = Some(StreamCache {
@@ -3963,6 +4176,8 @@ impl PacketariumApp {
             galley,
             decoded,
             built_at: Instant::now(),
+            find_stamp: self.find.stamp,
+            hit_y,
         });
     }
 
@@ -3989,6 +4204,7 @@ impl PacketariumApp {
         let mut health_filter: Option<String> = None;
         self.ensure_stream_spark(sid);
         self.ensure_decrypted(sid);
+        self.ensure_stream_hits(sid);
         {
             let s = &self.streams.streams[sid];
             ui.add_space(4.0);
@@ -4136,46 +4352,78 @@ impl PacketariumApp {
             self.save_stream_as(sid, kind);
         }
 
+        // A current Find match past the part of the conversation shown as text
+        // is shown in the Hex tab instead (decided before drawing, so the panel
+        // is drawn whole this frame).
+        if self.stream_tab == StreamTab::Conversation && self.find.scroll_frames > 0 && self.find.hit_index.is_some() {
+            self.ensure_stream_cache(ui, sid, ui.available_width() - 16.0);
+            if self.stream_cache.as_ref().is_some_and(|c| c.hit_y.is_none()) {
+                self.stream_tab = StreamTab::Hex;
+                self.status = "This match is past the part of the conversation shown as text, so it's shown in the Hex tab".into();
+            }
+        }
         match self.stream_tab {
             StreamTab::Messages => self.messages_view(ui, sid),
             StreamTab::Hex => {
                 self.ensure_hex_rows(sid);
+                let scroll = self.take_scroll_frame(ui.ctx());
                 let h = self.hex_rows.as_ref().expect("built above");
                 let s = view_stream(&self.streams, &self.decrypted, sid);
                 if s.chunks.is_empty() {
                     ui.label(RichText::new("No payload in this stream yet.").color(theme::WEAK));
                 } else {
+                    // Find matches as global byte ranges; the current one is scrolled to.
+                    let hits = self.find.stream_hits.as_ref().filter(|x| x.sid == sid).map_or(&[][..], |x| x.hits.as_slice());
+                    let current = self.find.hit_index;
+                    let marks: Vec<(std::ops::Range<usize>, bool)> = hits
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, (c, r))| {
+                            let b = *h.base.get(*c)?;
+                            Some((b + r.start..b + r.end, current == Some(i)))
+                        })
+                        .collect();
+                    let scroll_row = current.filter(|_| scroll).and_then(|i| hits.get(i)).and_then(|(c, r)| {
+                        let row_off = r.start / 16 * 16;
+                        h.rows.iter().position(|row| matches!(row, StreamRow::Bytes { chunk, off } if chunk == c && *off == row_off))
+                    });
                     let header = |ci: usize| chunk_header(s, &s.chunks[ci], first_ts).trim_end().to_string();
-                    hexview::stream_hex(ui, egui::Id::unique(("stream_hex", sid)), &s.chunks, &h.rows, &h.base, &h.dir_off, &header);
+                    let id = egui::Id::unique(("stream_hex", sid));
+                    hexview::stream_hex(ui, id, &s.chunks, &h.rows, &h.base, &h.dir_off, &header, &marks, scroll_row);
                 }
             }
             tab => {
                 let width = ui.available_width() - 16.0;
                 self.ensure_stream_cache(ui, sid, width);
+                let scroll = self.take_scroll_frame(ui.ctx());
                 let cache = self.stream_cache.as_ref().expect("built above");
                 let empty = view_stream(&self.streams, &self.decrypted, sid).chunks.is_empty();
-                egui::ScrollArea::vertical().id_salt(("stream_scroll", sid, tab == StreamTab::Decoded)).auto_shrink([false, false]).show(
-                    ui,
-                    |ui| {
-                        if tab == StreamTab::Decoded {
-                            if cache.decoded.is_empty() {
-                                ui.label(
-                                    RichText::new(
-                                        "No HTTP, DNS or TLS here. Open the Messages tab: it splits custom protocols \
+                let mut area =
+                    egui::ScrollArea::vertical().id_salt(("stream_scroll", sid, tab == StreamTab::Decoded)).auto_shrink([false, false]);
+                // Put the current Find match a third of the way down the view. The
+                // text is the only thing in the scroll area, so its offsets are the galley's.
+                if let Some(y) = cache.hit_y.filter(|_| scroll) {
+                    area = area.vertical_scroll_offset((y - ui.available_height() / 3.0).max(0.0));
+                }
+                area.show(ui, |ui| {
+                    if tab == StreamTab::Decoded {
+                        if cache.decoded.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "No HTTP, DNS or TLS here. Open the Messages tab: it splits custom protocols \
                                          into messages and parses any embedded JSON.",
-                                    )
-                                    .color(theme::WEAK),
-                                );
-                            } else {
-                                show_sections(ui, &cache.decoded, "stream", &mut self.json_as_text);
-                            }
-                        } else if empty {
-                            ui.label(RichText::new("No payload in this stream yet (only handshakes / ACKs).").color(theme::WEAK));
-                        } else if let Some(g) = &cache.galley {
-                            ui.add(egui::Label::new(g.clone()).selectable(true));
+                                )
+                                .color(theme::WEAK),
+                            );
+                        } else {
+                            show_sections(ui, &cache.decoded, "stream", &mut self.json_as_text);
                         }
-                    },
-                );
+                    } else if empty {
+                        ui.label(RichText::new("No payload in this stream yet (only handshakes / ACKs).").color(theme::WEAK));
+                    } else if let Some(g) = &cache.galley {
+                        ui.add(egui::Label::new(g.clone()).selectable(true));
+                    }
+                });
             }
         }
     }
@@ -4433,7 +4681,7 @@ impl PacketariumApp {
         });
         ui.separator();
         match self.msg_tab {
-            MsgTab::Hex => hexview::hex_view(ui, egui::Id::unique(("msg_hex", cache.sid, mi)), bytes, &detail.spans),
+            MsgTab::Hex => hexview::hex_view(ui, egui::Id::unique(("msg_hex", cache.sid, mi)), bytes, &detail.spans, None),
             tab => {
                 egui::ScrollArea::both().id_salt(("msg_scroll", tab as u8)).auto_shrink([false, false]).show(ui, |ui| match tab {
                     MsgTab::Json => {
@@ -4814,15 +5062,55 @@ fn chunk_header(s: &Stream, c: &Chunk, first_ts: f64) -> String {
     )
 }
 
-/// The coloured, merged conversation as a single layout job.
-fn conversation_job(s: &Stream, compact: bool, first_ts: f64, width: f32) -> LayoutJob {
+/// Bytes as conversation text (runs of binary collapsed when `compact`). A
+/// Find match (`mark`: Some(true) for the current one) is drawn so it can't
+/// be missed: the current one as dark text on solid orange, others tinted
+/// and underlined.
+fn append_bytes(job: &mut LayoutJob, data: &[u8], compact: bool, color: Color32, mark: Option<bool>, font: &FontId) {
+    let format = |c: Color32| {
+        let mut f = TextFormat::simple(font.clone(), c);
+        match mark {
+            Some(true) => {
+                f.background = theme::WARN;
+                f.color = theme::BG;
+            }
+            Some(false) => {
+                f.background = with_alpha(theme::WARN, 90);
+                f.underline = egui::Stroke::new(1.0, theme::WARN);
+            }
+            None => {}
+        }
+        f
+    };
+    if compact {
+        for (binary, text) in decode::text_segments(data, 4) {
+            job.append(&text, 0.0, format(if binary { with_alpha(theme::WEAK, 140) } else { color }));
+        }
+    } else {
+        job.append(&decode::text_view(data), 0.0, format(color));
+    }
+}
+
+/// The Conversation tab's text. `hits`: Find matches as (chunk, byte range),
+/// in order, highlighted (the `current` one stronger). Also returns the text
+/// before the current match, to measure where it is and scroll to it.
+fn conversation_job(
+    s: &Stream,
+    compact: bool,
+    first_ts: f64,
+    width: f32,
+    hits: &[(usize, std::ops::Range<usize>)],
+    current: Option<usize>,
+) -> (LayoutJob, Option<LayoutJob>) {
     let font = FontId::monospace(12.5);
     let fmt = |c: Color32| TextFormat::simple(font.clone(), c);
     let mut job = LayoutJob::default();
     job.wrap.max_width = width.max(100.0);
     job.wrap.break_anywhere = true;
+    let mut before = None;
+    let mut next_hit = 0;
     let mut budget = CONVERSATION_DISPLAY_LIMIT;
-    for c in &s.chunks {
+    for (ci, c) in s.chunks.iter().enumerate() {
         if c.gap_before > 0 {
             job.append(&format!("[… {} not captured …]\n", human_bytes(c.gap_before)), 0.0, fmt(theme::WARN));
         }
@@ -4830,12 +5118,12 @@ fn conversation_job(s: &Stream, compact: bool, first_ts: f64, width: f32) -> Lay
         job.append(&chunk_header(s, c, first_ts), 0.0, fmt(with_alpha(color, 150)));
         let take = c.data.len().min(budget);
         let data = &c.data[..take];
-        if compact {
-            for (binary, text) in decode::text_segments(data, 4) {
-                job.append(&text, 0.0, fmt(if binary { with_alpha(theme::WEAK, 140) } else { color }));
+        // Plain text up to each match, then the match on its highlight.
+        for (range, mark) in search::split_by_hits(data.len(), ci, hits, &mut next_hit) {
+            if mark.is_some() && mark == current {
+                before = Some(job.clone());
             }
-        } else {
-            job.append(&decode::text_view(data), 0.0, fmt(color));
+            append_bytes(&mut job, &data[range], compact, color, mark.map(|i| current == Some(i)), &font);
         }
         job.append("\n", 0.0, fmt(color));
         budget -= take;
@@ -4844,7 +5132,7 @@ fn conversation_job(s: &Stream, compact: bool, first_ts: f64, width: f32) -> Lay
             break;
         }
     }
-    job
+    (job, before)
 }
 
 fn conversation_text(s: &Stream, hex: bool, first_ts: f64) -> String {
