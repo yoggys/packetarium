@@ -45,6 +45,7 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
     Ok(out)
 }
 
+#[allow(clippy::large_enum_variant, reason = "almost every event is a packet; boxing would add an allocation per packet")]
 pub enum CaptureEvent {
     Packet(ParsedPacket),
     Error(String),

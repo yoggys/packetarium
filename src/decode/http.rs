@@ -136,12 +136,12 @@ pub fn parse_stream(b: &[u8], request_methods: &[String]) -> (Vec<Message>, usiz
             break;
         };
         let status = status_of(&head.first_line).unwrap_or(0);
-        let resp_index = out.iter().filter(|m| !m.is_request && m.status().map_or(true, |s| s >= 200)).count();
+        let resp_index = out.iter().filter(|m| !m.is_request && m.status().is_none_or(|s| s >= 200)).count();
         let no_body = !is_request
             && ((100..200).contains(&status)
                 || status == 204
                 || status == 304
-                || request_methods.get(resp_index).map_or(false, |m| m == "HEAD"));
+                || request_methods.get(resp_index).is_some_and(|m| m == "HEAD"));
         let te = header(&msg.headers, "transfer-encoding").unwrap_or("").to_ascii_lowercase();
         let cl = header(&msg.headers, "content-length").and_then(|v| v.trim().parse::<usize>().ok());
 

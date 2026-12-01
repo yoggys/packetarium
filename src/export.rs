@@ -138,7 +138,7 @@ pub fn packets_json<'a>(packets: impl Iterator<Item = &'a ParsedPacket>, first_t
             json_str(&p.dst_endpoint()),
             opt(Some(src_name.as_str()).filter(|s| !s.is_empty())),
             opt(Some(dst_name.as_str()).filter(|s| !s.is_empty())),
-            p.protos.iter().map(|x| json_str(x)).collect::<Vec<_>>().join(","),
+            p.protos.iter().map(json_str).collect::<Vec<_>>().join(","),
             p.wire_len,
             opt(p.process.as_deref()),
             opt(p.tcp_note),

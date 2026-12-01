@@ -471,8 +471,11 @@ const MOUSE_ACTIONS: &[(&str, &str)] = &[
     ("Hover a byte in a hex view", "Read it as 16/32/64-bit numbers and floats"),
 ];
 
-/// Filter cheat sheet by topic: (example, meaning, can be applied as is).
-const FILTER_GROUPS: &[(&str, &[(&str, &str, bool)])] = &[
+/// A cheat-sheet entry: (example, meaning, can be applied as is).
+type FilterExample = (&'static str, &'static str, bool);
+
+/// Filter cheat sheet by topic.
+const FILTER_GROUPS: &[(&str, &[FilterExample])] = &[
     (
         "Addresses & ports",
         &[
@@ -1284,7 +1287,7 @@ impl PacketariumApp {
                 self.names_dirty = true;
             }
         }
-        let matched = self.filter.as_ref().map_or(true, |f| f.matches(&p, &self.names));
+        let matched = self.filter.as_ref().is_none_or(|f| f.matches(&p, &self.names));
         if matched {
             self.filtered.push(p.index);
             if let Some(sid) = p.stream_id {
@@ -1470,7 +1473,7 @@ impl PacketariumApp {
         self.visible_streams.clear();
         self.stream_visible = vec![false; self.streams.streams.len()];
         for p in &self.packets {
-            if self.filter.as_ref().map_or(true, |f| f.matches(p, &self.names)) {
+            if self.filter.as_ref().is_none_or(|f| f.matches(p, &self.names)) {
                 self.filtered.push(p.index);
                 if let Some(sid) = p.stream_id {
                     mark_visible(&mut self.stream_visible, &mut self.visible_streams, sid);
@@ -1490,7 +1493,7 @@ impl PacketariumApp {
                 }
             }
         }
-        let uses_names = self.filter.as_ref().map_or(false, |f| f.uses_names);
+        let uses_names = self.filter.as_ref().is_some_and(|f| f.uses_names);
         if self.names_dirty && uses_names && self.last_refilter.elapsed() > Duration::from_millis(700) {
             self.refilter();
         } else if !uses_names {
@@ -1543,7 +1546,7 @@ impl PacketariumApp {
     /// Translate + validate the capture filter in the background whenever its text changes.
     fn request_bpf_check(&mut self) {
         let text = self.bpf.trim().to_string();
-        let done = self.bpf_check.as_ref().map_or(false, |(t, _)| *t == text);
+        let done = self.bpf_check.as_ref().is_some_and(|(t, _)| *t == text);
         if done || self.bpf_pending.as_deref() == Some(text.as_str()) {
             return;
         }
@@ -2220,7 +2223,7 @@ impl PacketariumApp {
                 (s.bytes_client + s.bytes_server, name.unwrap_or_else(|| s.server.0.to_string()), s.server.0)
             })
             .collect();
-        top.sort_by(|a, b| b.0.cmp(&a.0));
+        top.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut seen = HashSet::new();
         let hosts: Vec<(u64, String, IpAddr)> = top.into_iter().filter(|(_, h, _)| seen.insert(h.clone())).take(8).collect();
         if !hosts.is_empty() {
@@ -3352,7 +3355,7 @@ impl PacketariumApp {
     }
 
     fn ensure_packet_cache(&mut self, idx: usize) {
-        if self.packet_cache.as_ref().map_or(false, |c| c.idx == idx) {
+        if self.packet_cache.as_ref().is_some_and(|c| c.idx == idx) {
             return;
         }
         let p = &self.packets[idx];
@@ -3945,7 +3948,7 @@ impl PacketariumApp {
 
     fn ensure_hex_rows(&mut self, sid: usize) {
         let s = view_stream(&self.streams, &self.decrypted, sid);
-        if self.hex_rows.as_ref().map_or(false, |h| h.sid == sid && h.version == s.version) {
+        if self.hex_rows.as_ref().is_some_and(|h| h.sid == sid && h.version == s.version) {
             return;
         }
         let (rows, base, dir_off) = hexview::stream_rows(&s.chunks);
@@ -4152,7 +4155,7 @@ impl PacketariumApp {
             .messages
             .iter()
             .enumerate()
-            .filter(|(_, m)| q.is_empty() || type_q.map_or(false, |t| m.type_id == Some(t)) || m.preview.to_lowercase().contains(&q))
+            .filter(|(_, m)| q.is_empty() || type_q.is_some_and(|t| m.type_id == Some(t)) || m.preview.to_lowercase().contains(&q))
             .map(|(i, _)| i)
             .collect();
         self.msg_filter_key = Some(key);
@@ -4161,7 +4164,7 @@ impl PacketariumApp {
     fn ensure_msg_detail(&mut self, mi: usize) {
         let Some(c) = &self.msg_cache else { return };
         let key = (c.sid, c.version, mi);
-        if self.msg_detail.as_ref().map_or(false, |d| d.key == key) {
+        if self.msg_detail.as_ref().is_some_and(|d| d.key == key) {
             return;
         }
         let Some(m) = c.list.messages.get(mi) else { return };
@@ -4668,7 +4671,7 @@ fn format_duration(secs: f64) -> String {
 /// adapters), or simply the first one.
 fn default_device(devs: &[DeviceInfo]) -> usize {
     let usable =
-        |a: &String| a.parse::<std::net::Ipv4Addr>().map_or(false, |ip| !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified());
+        |a: &String| a.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified());
     devs.iter().position(|d| d.addrs.iter().any(usable)).unwrap_or(0)
 }
 
