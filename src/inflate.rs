@@ -1,4 +1,4 @@
-//! HTTP Content-Encoding decompression (gzip / deflate).
+//! HTTP Content-Encoding decompression (gzip / deflate / brotli).
 
 use std::io::Read;
 
@@ -17,6 +17,9 @@ pub fn inflate(encoding: &str, data: &[u8]) -> Option<Vec<u8>> {
                 out.clear();
                 let _ = flate2::read::DeflateDecoder::new(data).take(MAX_OUT).read_to_end(&mut out);
             }
+        }
+        "br" => {
+            let _ = brotli::Decompressor::new(data, 4096).take(MAX_OUT).read_to_end(&mut out);
         }
         _ => return None,
     }
@@ -55,4 +58,26 @@ pub fn raw_inflater() -> crate::decode::RawInflater {
         }
         Some(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn brotli_body() {
+        let text = b"hello brotli, hello brotli, hello brotli";
+        let mut packed = Vec::new();
+        {
+            let mut w = brotli::CompressorWriter::new(&mut packed, 4096, 5, 22);
+            w.write_all(text).unwrap();
+        }
+        assert_eq!(inflate("br", &packed).as_deref(), Some(&text[..]));
+    }
+
+    #[test]
+    fn unknown_encoding() {
+        assert_eq!(inflate("zstd", b"abc"), None);
+    }
 }
