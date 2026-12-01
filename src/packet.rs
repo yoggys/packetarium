@@ -3,7 +3,8 @@
 //! Everything here is pure (no I/O), so it can run on the capture thread and be
 //! unit-tested without libpcap.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 
@@ -34,6 +35,41 @@ pub const KNOWN_PROTOS: &[&str] = &[
     "eth", "vlan", "sll", "arp", "ip", "ipv4", "ipv6", "tcp", "udp", "icmp", "icmpv6", "dns", "mdns", "llmnr", "http", "tls", "quic",
     "dhcp", "ntp", "ssdp", "nbns",
 ];
+
+/// Protocol stack of a packet, lowest first, e.g. eth, ip, ipv4, tcp, tls.
+/// Stored as positions in `KNOWN_PROTOS`, so it takes 8 bytes and no allocation.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Protos {
+    ids: [u8; 7],
+    len: u8,
+}
+
+impl Protos {
+    pub fn push(&mut self, name: &'static str) {
+        let Some(id) = KNOWN_PROTOS.iter().position(|n| *n == name) else {
+            debug_assert!(false, "{name} is missing from KNOWN_PROTOS");
+            return;
+        };
+        if let Some(slot) = self.ids.get_mut(self.len as usize) {
+            *slot = id as u8;
+            self.len += 1;
+        }
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &'static str> + '_ {
+        self.ids[..self.len as usize].iter().map(|&i| KNOWN_PROTOS[i as usize])
+    }
+
+    pub fn last(&self) -> Option<&'static str> {
+        self.iter().next_back()
+    }
+}
+
+impl fmt::Debug for Protos {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TcpInfo {
@@ -73,8 +109,10 @@ pub fn tcp_flags_str(flags: u8) -> String {
 }
 
 thread_local! {
-    /// Set while `parse_summary` runs: layers aren't built at all.
-    static SUMMARY_ONLY: Cell<bool> = const { Cell::new(false) };
+    /// Set while `parse_with_layers` runs; otherwise layers aren't built at all.
+    static COLLECTING: Cell<bool> = const { Cell::new(false) };
+    /// Layers built by the running `parse_with_layers`.
+    static LAYERS: RefCell<Vec<Layer>> = const { RefCell::new(Vec::new()) };
 }
 
 /// One decoded protocol layer, shown as a collapsible tree in the UI.
@@ -84,13 +122,13 @@ pub struct Layer {
     pub fields: Vec<(String, String)>,
     /// Bytes of the frame this layer's header (or payload) occupies.
     pub range: Option<Range<usize>>,
-    /// Built during `parse_summary`, so it's thrown away: skip its fields.
+    /// Built outside `parse_with_layers`, so it's thrown away: skip its fields.
     skip: bool,
 }
 
 impl Layer {
     pub fn new(name: &str) -> Self {
-        if SUMMARY_ONLY.get() {
+        if !COLLECTING.get() {
             return Layer { skip: true, ..Default::default() };
         }
         Layer { name: name.to_string(), fields: Vec::new(), range: None, skip: false }
@@ -111,7 +149,7 @@ impl Layer {
 }
 
 /// Adds a field to a layer, building the key and value only when the layer is
-/// kept: `parse_summary` skips formatting the dozens of fields of every packet.
+/// kept: a plain `parse` skips formatting the dozens of fields of every packet.
 macro_rules! field {
     ($layer:ident, $key:expr, $value:expr $(,)?) => {
         if $layer.keeps() {
@@ -132,9 +170,9 @@ pub struct ParsedPacket {
     pub linktype: i32,
     /// The captured bytes, starting at the link-layer header.
     pub data: Vec<u8>,
-    /// Display labels for the source / destination columns.
-    pub src: String,
-    pub dst: String,
+    /// Source and destination hardware addresses (Ethernet only), shown when
+    /// the packet has no IP addresses.
+    pub macs: Option<[[u8; 6]; 2]>,
     pub src_ip: Option<IpAddr>,
     pub dst_ip: Option<IpAddr>,
     pub src_port: Option<u16>,
@@ -143,12 +181,12 @@ pub struct ParsedPacket {
     pub tcp: Option<TcpInfo>,
     /// Transport payload, as a range into `data`.
     pub payload: Range<usize>,
-    /// Protocol stack, lowest first, e.g. ["eth", "ip", "ipv4", "tcp", "tls"].
-    pub protos: Vec<&'static str>,
-    pub layers: Vec<Layer>,
+    pub protos: Protos,
     pub info: String,
-    /// Hostname ↔ IP pairs learned from this packet (DNS answers, TLS SNI, HTTP Host).
-    pub learned_names: Vec<(IpAddr, String)>,
+    /// Hostname ↔ IP pairs learned from this packet (DNS answers, TLS SNI,
+    /// HTTP Host). Boxed: most packets have none, and it's handed to the name
+    /// table once the packet is stored.
+    pub learned: Option<Box<Vec<(IpAddr, String)>>>,
     /// Conversation this packet belongs to (assigned by the stream table).
     pub stream_id: Option<usize>,
     /// Program that owns the connection (live capture only).
@@ -160,8 +198,17 @@ pub struct ParsedPacket {
 impl ParsedPacket {
     fn push_layer(&mut self, layer: Layer) {
         if !layer.skip {
-            self.layers.push(layer);
+            LAYERS.with_borrow_mut(|v| v.push(layer));
         }
+    }
+
+    fn learn(&mut self, ip: IpAddr, name: String) {
+        self.learned.get_or_insert_with(Default::default).push((ip, name));
+    }
+
+    #[cfg(test)]
+    pub fn learned_names(&self) -> &[(IpAddr, String)] {
+        self.learned.as_deref().map_or(&[], Vec::as_slice)
     }
 
     pub fn payload(&self) -> &[u8] {
@@ -170,23 +217,29 @@ impl ParsedPacket {
 
     /// Highest-level protocol name, for the "Protocol" column.
     pub fn top_proto(&self) -> &'static str {
-        self.protos.last().copied().unwrap_or("?")
+        self.protos.last().unwrap_or("?")
     }
 
     pub fn has_proto(&self, name: &str) -> bool {
-        self.protos.iter().any(|p| *p == name)
+        self.protos.iter().any(|p| p == name)
     }
 
     pub fn app_proto(&self) -> Option<&'static str> {
-        self.protos.iter().rev().copied().find(|p| APP_PROTOS.contains(p))
+        self.protos.iter().rev().find(|p| APP_PROTOS.contains(p))
     }
 
     pub fn src_endpoint(&self) -> String {
-        endpoint_label(&self.src, self.src_ip, self.src_port)
+        match self.src_ip {
+            Some(_) => endpoint_label("", self.src_ip, self.src_port),
+            None => self.macs.map(|m| mac(&m[0])).unwrap_or_default(),
+        }
     }
 
     pub fn dst_endpoint(&self) -> String {
-        endpoint_label(&self.dst, self.dst_ip, self.dst_port)
+        match self.dst_ip {
+            Some(_) => endpoint_label("", self.dst_ip, self.dst_port),
+            None => self.macs.map(|m| mac(&m[1])).unwrap_or_default(),
+        }
     }
 }
 
@@ -203,39 +256,44 @@ pub fn fmt_endpoint(ip: IpAddr, port: u16) -> String {
     endpoint_label("", Some(ip), Some(port))
 }
 
-/// Parse one frame for the packet list, without its decoded layers. Building
-/// every field of every packet was most of the time and memory of a big
-/// capture; `layers` decodes them for the one packet being looked at.
-pub fn parse_summary(linktype: i32, ts: f64, wire_len: u32, data: Vec<u8>) -> ParsedPacket {
+/// Parse one frame and also decode its layers, for the packet being looked at.
+/// A plain `parse` skips them: building every field of every packet was most
+/// of the time and memory of a big capture.
+pub fn parse_with_layers(linktype: i32, ts: f64, wire_len: u32, data: Vec<u8>) -> (ParsedPacket, Vec<Layer>) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            SUMMARY_ONLY.set(false);
+            COLLECTING.set(false);
+            LAYERS.with_borrow_mut(Vec::clear);
         }
     }
-    SUMMARY_ONLY.set(true);
     let _reset = Reset;
-    parse(linktype, ts, wire_len, data)
+    LAYERS.with_borrow_mut(Vec::clear);
+    COLLECTING.set(true);
+    let p = parse(linktype, ts, wire_len, data);
+    let layers = LAYERS.take();
+    (p, layers)
 }
 
-/// The decoded layers of a packet stored by `parse_summary`, plus what the
-/// capture worked out about it (program, TCP analysis).
+/// The decoded layers of a stored packet, plus what the capture worked out
+/// about it (program, TCP analysis).
 pub fn layers(p: &ParsedPacket) -> Vec<Layer> {
-    let mut layers = parse(p.linktype, p.ts, p.wire_len, p.data.clone()).layers;
+    let (_, mut layers) = parse_with_layers(p.linktype, p.ts, p.wire_len, p.data.clone());
     if p.process.is_some() || p.tcp_note.is_some() {
-        let mut l = Layer::new("Analysis");
+        let mut l = Layer { name: "Analysis".into(), ..Default::default() };
         if let Some(n) = &p.process {
-            field!(l, "Program", n.to_string());
+            l.add("Program", n.to_string());
         }
         if let Some(n) = p.tcp_note {
-            field!(l, "TCP", n);
+            l.add("TCP", n);
         }
         layers.push(l);
     }
     layers
 }
 
-/// Parse one captured frame. `linktype` is the pcap DLT value of the capture.
+/// Parse one captured frame for the packet list (without its decoded layers;
+/// see `parse_with_layers`). `linktype` is the pcap DLT value of the capture.
 pub fn parse(linktype: i32, ts: f64, wire_len: u32, data: Vec<u8>) -> ParsedPacket {
     let mut p = ParsedPacket { ts, wire_len, linktype, payload: 0..0, ..Default::default() };
 
@@ -366,8 +424,10 @@ fn ethernet(p: &mut ParsedPacket, d: &[u8]) -> Option<()> {
     let mut l = Layer::new("Ethernet II");
     field!(l, "Destination", mac(&h[0..6]));
     field!(l, "Source", mac(&h[6..12]));
-    p.dst = mac(&h[0..6]);
-    p.src = mac(&h[6..12]);
+    let (mut src, mut dst) = ([0u8; 6], [0u8; 6]);
+    src.copy_from_slice(&h[6..12]);
+    dst.copy_from_slice(&h[0..6]);
+    p.macs = Some([src, dst]);
     p.protos.push("eth");
     let mut et = be16(d, 12)?;
     let mut off = 14;
@@ -512,8 +572,6 @@ fn ipv6(p: &mut ParsedPacket, d: &[u8], off: usize) -> Option<()> {
 fn set_ips(p: &mut ParsedPacket, src: IpAddr, dst: IpAddr, proto: u8) {
     p.src_ip = Some(src);
     p.dst_ip = Some(dst);
-    p.src = src.to_string();
-    p.dst = dst.to_string();
     p.ip_proto = Some(proto);
 }
 
@@ -715,7 +773,7 @@ fn app_detect(p: &mut ParsedPacket, d: &[u8]) {
             p.push_layer(l.at(p.payload.clone()));
             if m.is_response() {
                 for (ip, name) in m.address_names() {
-                    p.learned_names.push((ip, name));
+                    p.learn(ip, name);
                 }
             }
             return;
@@ -758,7 +816,7 @@ fn app_detect(p: &mut ParsedPacket, d: &[u8]) {
                     let host = strip_port(v);
                     if host.parse::<IpAddr>().is_err() && !host.is_empty() {
                         if let Some(ip) = p.dst_ip {
-                            p.learned_names.push((ip, host.to_ascii_lowercase()));
+                            p.learn(ip, host.to_ascii_lowercase());
                         }
                     }
                 }
@@ -778,7 +836,7 @@ fn app_detect(p: &mut ParsedPacket, d: &[u8]) {
             if let Some(sni) = &r.sni {
                 field!(l, "Server name (SNI)", sni);
                 if let Some(ip) = p.dst_ip {
-                    p.learned_names.push((ip, sni.to_ascii_lowercase()));
+                    p.learn(ip, sni.to_ascii_lowercase());
                 }
             }
             if !r.alpn.is_empty() {
@@ -827,7 +885,7 @@ fn app_detect(p: &mut ParsedPacket, d: &[u8]) {
                 field!(l, "Server name (SNI)", &name);
                 p.info.push_str(&format!(" (SNI {name})"));
                 if let Some(ip) = p.dst_ip {
-                    p.learned_names.push((ip, name.to_ascii_lowercase()));
+                    p.learn(ip, name.to_ascii_lowercase());
                 }
             }
         }
@@ -890,22 +948,25 @@ pub mod tests {
         assert_eq!(p.dst_port, Some(80));
         assert!(p.has_proto("http"));
         assert_eq!(p.info, "GET /x HTTP/1.1");
-        assert_eq!(p.learned_names, vec![("93.184.216.34".parse().unwrap(), "example.com".to_string())]);
+        assert_eq!(p.learned_names(), [("93.184.216.34".parse().unwrap(), "example.com".to_string())]);
         assert!(p.payload().starts_with(b"GET"));
     }
 
     #[test]
     fn summary_matches_full_parse() {
         let f = tcp_frame([10, 0, 0, 2], 51000, [93, 184, 216, 34], 80, 1000, 0x18, b"GET /x HTTP/1.1\r\nHost: example.com\r\n\r\n");
-        let full = parse(1, 1.5, f.len() as u32, f.clone());
-        let mut sum = parse_summary(1, 1.5, f.len() as u32, f);
-        assert!(sum.layers.is_empty());
-        assert_eq!((&sum.info, &sum.protos, &sum.src, &sum.dst), (&full.info, &full.protos, &full.src, &full.dst));
-        assert_eq!((sum.payload.clone(), &sum.learned_names), (full.payload.clone(), &full.learned_names));
+        let (full, full_layers) = parse_with_layers(1, 1.5, f.len() as u32, f.clone());
+        let mut sum = parse(1, 1.5, f.len() as u32, f);
+        assert_eq!((&sum.info, sum.protos, sum.macs), (&full.info, full.protos, full.macs));
+        assert_eq!((sum.payload.clone(), sum.learned_names()), (full.payload.clone(), full.learned_names()));
+        assert_eq!(sum.protos.iter().collect::<Vec<_>>(), ["eth", "ip", "ipv4", "tcp", "http"]);
+        assert_eq!((sum.src_endpoint(), sum.dst_endpoint()), ("10.0.0.2:51000".to_string(), "93.184.216.34:80".to_string()));
         let names = |ls: &[Layer]| ls.iter().map(|l| (l.name.clone(), l.fields.clone(), l.range.clone())).collect::<Vec<_>>();
-        assert_eq!(names(&layers(&sum)), names(&full.layers));
-        // The summary flag is reset afterwards: full parses keep their layers.
-        assert!(!parse(1, 1.5, sum.data.len() as u32, sum.data.clone()).layers.is_empty());
+        assert!(full_layers.len() >= 4);
+        assert_eq!(names(&layers(&sum)), names(&full_layers));
+        // Collecting stops afterwards: a later plain parse builds no layers.
+        parse(1, 1.5, sum.data.len() as u32, sum.data.clone());
+        assert!(LAYERS.with_borrow(Vec::is_empty));
         sum.tcp_note = Some("retransmission");
         assert_eq!(layers(&sum).last().map(|l| l.name.as_str()), Some("Analysis"));
     }
@@ -938,7 +999,7 @@ pub mod tests {
         let p = parse(1, 0.0, f.len() as u32, f);
         assert!(p.has_proto("quic"));
         assert_eq!(p.info, "QUIC Initial (SNI q.example)");
-        assert_eq!(p.learned_names.len(), 1);
+        assert_eq!(p.learned_names().len(), 1);
     }
 
     #[test]
