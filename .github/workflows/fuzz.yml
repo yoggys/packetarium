@@ -1,0 +1,56 @@
+# Feeds random and broken packets, conversations and message bodies to the
+# decoders (fuzz/), looking for crashes and hangs. Weekly, when the decoders
+# change, and on demand. A failing run uploads the input that broke it.
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "41 3 * * 0"
+  pull_request:
+    paths: ["src/decode/**", "src/packet.rs", "src/stream.rs", "src/inflate.rs", "fuzz/**"]
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes per target
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [packet, stream, formats]
+    env:
+      # Short on pull requests, longer on the weekly run.
+      MINUTES: ${{ github.event_name == 'pull_request' && '2' || inputs.minutes || '10' }}
+    steps:
+      - uses: actions/checkout@v7
+      # Fuzzing needs nightly Rust; the app itself stays on the version in rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --locked
+      # Inputs found earlier make the next run start where this one stopped.
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz ${{ matrix.target }}
+        working-directory: fuzz
+        run: |
+          [[ "$MINUTES" =~ ^[0-9]+$ ]] || { echo "minutes must be a number"; exit 1; }
+          cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=$((MINUTES * 60)) -timeout=10 -rss_limit_mb=2048
+      - name: Keep the input that failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-${{ matrix.target }}-crash
+          path: fuzz/artifacts/${{ matrix.target }}

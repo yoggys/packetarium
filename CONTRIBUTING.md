@@ -20,6 +20,20 @@ Setup scripts install everything needed: `scripts\setup.bat` on Windows (includi
 - `cargo clippy --all-targets` — fix what's reasonable.
 - Keep the UI consistent with the existing look (colours in `src/theme.rs`, icons in `src/icons.rs`).
 
+## Fuzzing
+
+The decoders read untrusted network data, so `fuzz/` feeds them random and broken input to find crashes and hangs. It runs weekly in CI and on pull requests that change the decoders. To run it yourself (Linux or macOS, nightly Rust):
+
+```bash
+cargo install cargo-fuzz
+cd fuzz
+cargo +nightly fuzz run packet     # single frames, every link type
+cargo +nightly fuzz run stream     # conversations: reassembly and stream decoders
+cargo +nightly fuzz run formats    # message bodies and protocol records
+```
+
+A crash saves its input under `fuzz/artifacts/`; `cargo +nightly fuzz run <target> <file>` replays it. Please report crashes privately (see [SECURITY.md](SECURITY.md)).
+
 ## Commit messages
 
 Pull request titles (and commits) use [conventional commits](https://www.conventionalcommits.org), because the changelog and version numbers are generated from them:
