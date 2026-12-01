@@ -290,7 +290,7 @@ pub fn netbios_ns(b: &[u8]) -> Option<Decoded> {
     }
     let flags = be16(b, 2)?;
     let (qd, an) = (be16(b, 4)?, be16(b, 6)?);
-    if qd + an == 0 || b[12] != 32 {
+    if (qd == 0 && an == 0) || b[12] != 32 {
         return None;
     }
     let (name, suffix) = netbios_name(&b[13..45])?;
@@ -463,6 +463,9 @@ mod tests {
         b.extend_from_slice(&enc);
         b.extend_from_slice(&[0, 0, 0x20, 0, 1]);
         assert_eq!(netbios_ns(&b).unwrap().info, "NBNS query FRED<20>");
+        // Huge record counts (found by fuzzing) used to overflow.
+        b[4..8].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        assert!(netbios_ns(&b).is_some());
     }
 
     #[test]
