@@ -23,6 +23,7 @@ eframe = { version = "0.37", default-features = false, features = ["accesskit", 
 egui_extras = { version = "0.37", features = ["serde"] }
 pcap = "2.2"
 flate2 = "1"
+brotli = "8"
 rfd = "0.18"
 regex = "1"
 # Faster than the system allocator for the many small allocations of decoded

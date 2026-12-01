@@ -17,6 +17,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 flate2 = "1"
+brotli = "8"
 
 # Its own workspace, so it never becomes part of the app's build.
 [workspace]

@@ -3961,6 +3961,7 @@ impl PacketariumApp {
         };
         let mut show_packets = false;
         let mut copy = false;
+        let mut copy_curl = false;
         let mut save: Option<SaveKind> = None;
         let mut health_filter: Option<String> = None;
         self.ensure_stream_spark(sid);
@@ -4001,10 +4002,17 @@ impl PacketariumApp {
                         chip(ui, "decrypted", theme::GOOD).on_hover_text(info.as_str());
                     }
                     Some(Err(e)) => {
-                        chip(ui, "not decrypted", theme::WARN).on_hover_text(e.as_str());
+                        let (short, advice) = tlsdec::explain(e);
+                        let hover = if advice.is_empty() { e.clone() } else { format!("{e}\n\n{advice}") };
+                        chip(ui, format!("not decrypted: {short}"), theme::WARN).on_hover_text(hover);
                     }
                     None if s.app == Some("tls") => {
-                        chip(ui, "encrypted", theme::WEAK).on_hover_text("Load a TLS key log (HTTPS keys ▾) to read this connection");
+                        chip(ui, "encrypted · no key log", theme::WEAK).on_hover_text("Load a TLS key log (HTTPS keys ▾) to read this connection");
+                    }
+                    None if s.app == Some("quic") => {
+                        chip(ui, "encrypted (QUIC)", theme::WEAK).on_hover_text(
+                            "QUIC (HTTP/3) can't be decrypted yet: only its server name and ALPN are readable. To read this traffic, turn QUIC off in the browser so it uses TLS over TCP, which a key log can decrypt.",
+                        );
                     }
                     None => {}
                 }
@@ -4047,6 +4055,14 @@ impl PacketariumApp {
                     if ui.button("Copy").on_hover_text("Copy the whole conversation (or decoded view) as text").clicked() {
                         copy = true;
                     }
+                    if matches!(view_stream(&self.streams, &self.decrypted, sid).app, Some("http" | "http2"))
+                        && ui
+                            .button("Copy as curl")
+                            .on_hover_text("Copy each HTTP request as a curl command (bash / zsh quoting)")
+                            .clicked()
+                    {
+                        copy_curl = true;
+                    }
                     if ui.button("Show packets").on_hover_text(format!("Set the display filter to stream == {sid}")).clicked() {
                         show_packets = true;
                     }
@@ -4076,6 +4092,22 @@ impl PacketariumApp {
             };
             ui.ctx().copy_text(text);
             self.status = "Copied to clipboard".into();
+        }
+        if copy_curl {
+            let raw = &self.streams.streams[sid];
+            let https = raw.app == Some("tls") || raw.server.1 == 443;
+            let s = view_stream(&self.streams, &self.decrypted, sid);
+            let side = |client: bool| -> Vec<u8> {
+                s.chunks.iter().filter(|c| c.from_client == client).flat_map(|c| c.data.iter().copied()).collect()
+            };
+            let cmds = decode::curl::commands(&side(true), &side(false), https, &s.server_label());
+            if cmds.is_empty() {
+                self.status = "No HTTP requests in this conversation".into();
+            } else {
+                let n = cmds.len();
+                ui.ctx().copy_text(cmds.join("\n\n"));
+                self.status = format!("Copied {n} request{} as curl", if n == 1 { "" } else { "s" });
+            }
         }
         if let Some(kind) = save {
             self.save_stream_as(sid, kind);
