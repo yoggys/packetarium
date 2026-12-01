@@ -41,6 +41,35 @@ pub struct Chunk {
     pub data: Vec<u8>,
     /// Bytes known to be missing (not captured) right before this chunk.
     pub gap_before: u64,
+    /// Where later packets' data starts inside `data`: (timestamp, byte offset),
+    /// one per packet merged into this chunk. Lets `drop_before` keep the newer
+    /// part of a long chunk.
+    marks: Vec<(f64, usize)>,
+}
+
+impl Chunk {
+    /// Cut the data that arrived before `ts`. Returns the bytes removed; the
+    /// chunk is empty afterwards if all of it was older.
+    fn drop_before(&mut self, ts: f64) -> usize {
+        if self.ts >= ts {
+            return 0;
+        }
+        let Some(k) = self.marks.iter().position(|m| m.0 >= ts) else {
+            let n = self.data.len();
+            self.data = Vec::new();
+            self.marks = Vec::new();
+            return n;
+        };
+        let (new_ts, cut) = self.marks[k];
+        self.data.drain(..cut);
+        self.data.shrink_to_fit();
+        self.marks.drain(..=k);
+        for m in &mut self.marks {
+            m.1 -= cut;
+        }
+        self.ts = new_ts;
+        cut
+    }
 }
 
 /// (timestamp, packet index, bytes, gap before)
@@ -302,6 +331,28 @@ impl Stream {
         out
     }
 
+    /// Remove data that arrived before `ts`; what's removed from each side is
+    /// added to the gap before that side's next chunk.
+    fn drop_chunks_before(&mut self, ts: f64) {
+        let mut removed = [0u64; 2];
+        for c in &mut self.chunks {
+            let n = c.drop_before(ts) as u64;
+            if n > 0 {
+                removed[c.from_client as usize] += n + if c.data.is_empty() { c.gap_before } else { 0 };
+            }
+        }
+        if removed == [0, 0] {
+            return;
+        }
+        self.chunks.retain(|c| !c.data.is_empty());
+        for client in [false, true] {
+            if let Some(c) = self.chunks.iter_mut().find(|c| c.from_client == client) {
+                c.gap_before += removed[client as usize];
+            }
+        }
+        self.version += 1;
+    }
+
     /// Bytes waiting for a missing segment (shown as a hint in the UI).
     pub fn pending_bytes(&self) -> usize {
         self.dirs.iter().flat_map(|d| d.pending.values()).map(|v| v.2.len()).sum()
@@ -321,13 +372,14 @@ impl Stream {
             if merge && gap == 0 {
                 if let Some(last) = self.chunks.last_mut() {
                     if last.from_client == from_client {
+                        last.marks.push((ts, last.data.len()));
                         last.data.extend_from_slice(&data);
                         continue;
                     }
                 }
             }
             self.health.missing_bytes += gap;
-            self.chunks.push(Chunk { from_client, ts, data, gap_before: gap });
+            self.chunks.push(Chunk { from_client, ts, data, gap_before: gap, marks: Vec::new() });
         }
     }
 
@@ -564,6 +616,49 @@ impl StreamTable {
         Some(id)
     }
 
+    /// Forget packets `0..cut` (the oldest, dropped by the memory limit) and
+    /// renumber the rest so packet `cut` becomes 0. Conversations with no
+    /// packets left are removed; the others keep going (TCP analysis and
+    /// reassembly carry on) but lose the data that arrived before `cutoff_ts`,
+    /// shown as a gap. Returns each old stream id's new id (None if removed),
+    /// and the removed streams so the caller can free them elsewhere.
+    pub fn drop_before(&mut self, cut: usize, cutoff_ts: f64) -> (Vec<Option<usize>>, Vec<Stream>) {
+        let mut remap = Vec::with_capacity(self.streams.len());
+        let mut kept = Vec::with_capacity(self.streams.len());
+        let mut gone = Vec::new();
+        for mut s in std::mem::take(&mut self.streams) {
+            let first_new = s.packets.partition_point(|&i| i < cut);
+            if first_new == s.packets.len() {
+                remap.push(None);
+                gone.push(s);
+                continue;
+            }
+            s.packets.drain(..first_new);
+            for i in &mut s.packets {
+                *i -= cut;
+            }
+            for d in &mut s.dirs {
+                for v in d.pending.values_mut() {
+                    v.1 = v.1.saturating_sub(cut);
+                }
+            }
+            if first_new > 0 {
+                s.drop_chunks_before(cutoff_ts);
+            }
+            remap.push(Some(kept.len()));
+            kept.push(s);
+        }
+        self.streams = kept;
+        self.map.retain(|_, id| match remap[*id] {
+            Some(n) => {
+                *id = n;
+                true
+            }
+            None => false,
+        });
+        (remap, gone)
+    }
+
     /// Deliver all buffered out-of-order data (call when the capture stops).
     pub fn flush_all(&mut self) {
         for s in &mut self.streams {
@@ -679,6 +774,30 @@ mod tests {
         assert_eq!(h.rtt_samples, 2);
         assert!((h.rtt_min - 0.020).abs() < 1e-9 && (h.rtt_max - 0.030).abs() < 1e-9);
         assert_eq!(t.streams[0].chunks[0].data, b"abcdefghijkl");
+    }
+
+    #[test]
+    fn drop_before_keeps_newer_data_and_renumbers() {
+        let mut t = StreamTable::default();
+        // Stream 0 only has old packets; stream 1 spans the cut.
+        t.add(&pkt(0, udp_frame(C, 7000, S, 53, b"old")));
+        t.add(&pkt(1, tcp_frame(C, 5000, S, 80, 100, 0x02, b"")));
+        t.add(&pkt(2, tcp_frame(C, 5000, S, 80, 101, 0x18, b"aaaa")));
+        t.add(&pkt(3, tcp_frame(C, 5000, S, 80, 105, 0x18, b"bbbb")));
+        t.add(&pkt(4, tcp_frame(C, 5000, S, 80, 109, 0x18, b"cccc")));
+        assert_eq!(t.streams[1].chunks.len(), 1, "consecutive data is merged into one chunk");
+
+        let (remap, gone) = t.drop_before(3, 3.0);
+        assert_eq!(remap, vec![None, Some(0)]);
+        assert_eq!(gone.len(), 1);
+        let s = &t.streams[0];
+        assert_eq!(s.packets, vec![0, 1]);
+        assert_eq!(s.chunks[0].data, b"bbbbcccc");
+        assert_eq!(s.chunks[0].gap_before, 4);
+        // The flow still maps to the kept stream, and reassembly carries on.
+        assert_eq!(t.add(&pkt(2, tcp_frame(C, 5000, S, 80, 113, 0x18, b"dd"))), Some(0));
+        assert_eq!(t.streams[0].chunks[0].data, b"bbbbccccdd");
+        assert_eq!(t.last_note, None);
     }
 
     #[test]
