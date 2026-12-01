@@ -1285,12 +1285,14 @@ impl PacketariumApp {
         }
     }
 
-    /// Memory limit reached or memory low: drop (or save) the oldest half and rebuild
-    /// conversations and the view from the newer half.
+    /// Memory limit reached or memory low: drop (or save) the oldest half. The
+    /// rest is renumbered in place: conversations keep their state and only lose
+    /// their older data, and the view keeps its filter results and selection.
     fn trim_oldest(&mut self, reason: &str) {
         let half = self.packets.len() / 2;
         let newer = self.packets.split_off(half);
-        let old = std::mem::take(&mut self.packets);
+        let old = std::mem::replace(&mut self.packets, newer);
+        self.total_bytes = self.total_bytes.saturating_sub(old.iter().map(|p| p.wire_len as u64).sum());
         self.status = format!("{reason}: dropped the oldest {half} packets");
         // Saving and freeing the old half happen on another thread, so the window keeps going.
         match (self.autosave_dir.clone(), old.first().map(|p| (p.ts, p.linktype))) {
@@ -1312,18 +1314,66 @@ impl PacketariumApp {
             }
             _ => free_later(move || free_gradually(old)),
         }
-        self.clear();
-        self.packets.reserve(newer.len());
-        self.filtered.reserve(newer.len());
-        for mut p in newer {
-            // Undo what ingest added; it's recomputed.
-            if let Some(n) = p.tcp_note.take() {
-                if let Some(rest) = p.info.strip_prefix(&format!("[{n}] ")) {
-                    p.info = rest.to_string();
-                }
-            }
-            self.ingest(p);
+        self.renumber_after_drop(half);
+    }
+
+    /// The oldest `cut` packets are gone: shift every packet number and
+    /// conversation id that's kept, and forget what referred to dropped ones.
+    fn renumber_after_drop(&mut self, cut: usize) {
+        let cutoff_ts = self.packets.first().map_or(f64::MAX, |p| p.ts);
+        let (remap, gone) = self.streams.drop_before(cut, cutoff_ts);
+        let new_sid = |sid: usize| remap.get(sid).copied().flatten();
+        for p in &mut self.packets {
+            p.index -= cut;
+            p.stream_id = p.stream_id.and_then(new_sid);
         }
+        let mut gone_dec = Vec::new();
+        self.decrypted = std::mem::take(&mut self.decrypted)
+            .into_iter()
+            .filter_map(|(sid, d)| match new_sid(sid) {
+                Some(n) => Some((n, d)),
+                None => {
+                    gone_dec.push(d);
+                    None
+                }
+            })
+            .collect();
+        free_later(move || {
+            free_gradually(gone);
+            drop(gone_dec);
+        });
+
+        self.filtered.retain(|&i| i >= cut);
+        for i in &mut self.filtered {
+            *i -= cut;
+        }
+        self.filter_gen += 1;
+        self.stream_visible = vec![false; self.streams.streams.len()];
+        self.visible_streams.clear();
+        for &i in &self.filtered {
+            if let Some(sid) = self.packets[i].stream_id {
+                mark_visible(&mut self.stream_visible, &mut self.visible_streams, sid);
+            }
+        }
+
+        self.selected_packet = self.selected_packet.and_then(|i| i.checked_sub(cut));
+        self.scroll_packet_row = None;
+        self.scroll_stream_row = None;
+        self.selected_stream = self.selected_stream.and_then(new_sid);
+        // The conversation may have lost its older messages, so positions in it shift.
+        self.selected_msg = None;
+        self.packet_cache = None;
+        self.stream_cache = None;
+        self.msg_cache = None;
+        self.msg_detail = None;
+        self.msg_filter_key = None;
+        self.hex_rows = None;
+        self.stats = None;
+        self.stream_spark = None;
+        self.find.results.clear();
+        self.find.current = None;
+        self.find.key = None;
+        self.find.hit = None;
     }
 
     // ───────────────────────────── filtering ─────────────────────────────
