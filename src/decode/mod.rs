@@ -4,12 +4,14 @@ pub mod curl;
 pub mod dns;
 pub mod formats;
 pub mod frames;
+pub mod h3;
 pub mod hpack_tables;
 pub mod http;
 pub mod http2;
 pub mod json;
 pub mod lan;
 pub mod quic;
+pub mod quicdec;
 pub mod tls;
 pub mod tlsdec;
 pub mod websocket;
@@ -433,6 +435,9 @@ pub fn json_sections(data: &[u8], label: &str) -> Vec<Section> {
 
 /// Decode a reassembled conversation.
 pub fn decode_stream(s: &Stream, infl: Inflater) -> Vec<Section> {
+    if !s.quic_ids.is_empty() {
+        return h3::sections(s, infl);
+    }
     let client: Vec<u8> = s.chunks.iter().filter(|c| c.from_client).flat_map(|c| c.data.iter().copied()).collect();
     let server: Vec<u8> = s.chunks.iter().filter(|c| !c.from_client).flat_map(|c| c.data.iter().copied()).collect();
     let dns_port = [53u16, 5353, 5355].iter().any(|p| s.client.1 == *p || s.server.1 == *p);

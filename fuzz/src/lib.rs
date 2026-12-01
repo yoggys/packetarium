@@ -15,7 +15,7 @@ pub mod packet;
 #[path = "../../src/stream.rs"]
 pub mod stream;
 
-use decode::{curl, dns, formats, frames, http, http2, json, lan, quic, tls, websocket, x509};
+use decode::{curl, dns, formats, frames, h3, http, http2, json, lan, quic, quicdec, tls, tlsdec, websocket, x509};
 use inflate::{inflate, raw_inflater};
 
 /// Link types the capture can hand over.
@@ -108,15 +108,21 @@ pub fn formats(data: &[u8]) {
             }
             sink(tls::handshake_details(a, b, d.first().is_some_and(|x| x & 1 == 1)));
         }
-        10 => sink((quic::parse_datagram(d, None), quic::describe_datagram(d))),
-        11 => sink(quic::describe_connection(&[a], &[b])),
+        10 => sink((quic::parse_datagram(d, None), quic::describe_datagram(d), quicdec::frames(d))),
+        11 => sink((
+            quic::describe_connection(&[a], &[b]),
+            quicdec::decrypt(&[(true, 0.0, a), (false, 0.001, b)], &tlsdec::KeyLog::default()),
+        )),
         12 => sink((http::parse_stream(d, &[]), http::dechunk(d), http::parse_head_lenient(d), curl::commands(a, b, true, "h"))),
-        13 => sink((http2::frames(d), http2::exchanges(a, b), http2::sections(a, b, inflate))),
+        13 => {
+            sink((http2::frames(d), http2::exchanges(a, b), http2::sections(a, b, inflate)));
+            http3(a, b);
+        }
         14 => sink((lan::dhcp(d), lan::ntp(d), lan::ssdp(d), lan::netbios_ns(d))),
         15 => sink((frames::detect(d), frames::strings(d, 4, 64))),
         16 => sink((inflate("gzip", d), inflate("deflate", d), inflate("br", d), raw_inflater()(d))),
         17 => sink(websocket::detect(a, b)),
-        18 => sink(tls::plaintext_handshake(d)),
+        18 => sink((tls::plaintext_handshake(d), tlsdec::decrypt(a, b, &tlsdec::KeyLog::default()))),
         _ => {
             let text = String::from_utf8_lossy(d);
             sink((decode::text_view(d), decode::hexdump(d, 4096), decode::pretty_json(&text), decode::json_sections(d, "body")));
@@ -125,6 +131,16 @@ pub fn formats(data: &[u8]) {
 }
 
 /// Keeps a result alive until here, so nothing is optimised away.
+/// QPACK and HTTP/3 framing: `a` as an encoder stream, `b` as a field section,
+/// and both as the control, encoder and request streams of a connection.
+fn http3(a: &[u8], b: &[u8]) {
+    let mut q = h3::Qpack::default();
+    q.max_capacity = 4096;
+    q.encoder_stream(a);
+    sink((q.field_section(b), h3::frames(b)));
+    sink(h3::connection([(true, 0.0, 2, a), (false, 0.0, 3, b), (true, 0.0, 6, a), (true, 0.0, 0, b), (false, 0.0, 0, a)]));
+}
+
 fn sink<T>(value: T) {
     std::hint::black_box(value);
 }

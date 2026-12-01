@@ -2,9 +2,9 @@
 //! keys we can know: QUIC Initial packets (keys derive from public values) and
 //! TLS sessions whose keys were logged by the client (SSLKEYLOGFILE).
 //!
-//! Hashes: MD5 (fingerprints only), SHA-256, SHA-384, SHA-512. HMAC, HKDF and the
-//! TLS 1.2 PRF. Ciphers: AES-128/256 (encrypt direction), AES-GCM and
-//! ChaCha20-Poly1305. None of this is constant-time; it only ever decrypts
+//! Hashes: MD5 (fingerprints only), SHA-1 (TLS CBC record MACs), SHA-256,
+//! SHA-384, SHA-512. HMAC, HKDF and the TLS 1.2 PRF. Ciphers: AES-128/256,
+//! AES-CBC, AES-GCM and ChaCha20-Poly1305. None of this is constant-time; it only ever decrypts
 //! traffic for display.
 
 // ───────────────────────────── hashes ─────────────────────────────
@@ -12,6 +12,7 @@
 /// A hash function usable with HMAC / HKDF.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hash {
+    Sha1,
     Sha256,
     Sha384,
 }
@@ -19,18 +20,20 @@ pub enum Hash {
 impl Hash {
     pub fn len(self) -> usize {
         match self {
+            Hash::Sha1 => 20,
             Hash::Sha256 => 32,
             Hash::Sha384 => 48,
         }
     }
     fn block(self) -> usize {
         match self {
-            Hash::Sha256 => 64,
+            Hash::Sha1 | Hash::Sha256 => 64,
             Hash::Sha384 => 128,
         }
     }
     pub fn digest(self, parts: &[&[u8]]) -> Vec<u8> {
         match self {
+            Hash::Sha1 => sha1(parts).to_vec(),
             Hash::Sha256 => sha256(parts).to_vec(),
             Hash::Sha384 => sha512_core(parts, &SHA384_IV)[..48].to_vec(),
         }
@@ -69,6 +72,43 @@ fn md_blocks<const B: usize>(parts: &[&[u8]], len_bytes: usize, big_endian: bool
         buf[B - len_bytes..].copy_from_slice(&le[..len_bytes]);
     }
     block(&buf);
+}
+
+/// SHA-1: only for the record MACs of older TLS 1.2 CBC cipher suites.
+pub fn sha1(parts: &[&[u8]]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    md_blocks::<64>(parts, 8, true, |blk| {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([blk[4 * i], blk[4 * i + 1], blk[4 * i + 2], blk[4 * i + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i / 20 {
+                0 => ((b & c) | (!b & d), 0x5a827999),
+                1 => (b ^ c ^ d, 0x6ed9eba1),
+                2 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
+            *x = x.wrapping_add(y);
+        }
+    });
+    let mut out = [0u8; 20];
+    for (i, v) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
 }
 
 const K256: [u32; 64] = [
@@ -401,12 +441,35 @@ const SBOX: [u8; 256] = {
     sbox
 };
 
+const INV_SBOX: [u8; 256] = {
+    let mut inv = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        inv[SBOX[i] as usize] = i as u8;
+        i += 1;
+    }
+    inv
+};
+
+/// Multiplication in AES's GF(2^8).
+fn gmul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0;
+    while b != 0 {
+        if b & 1 != 0 {
+            p ^= a;
+        }
+        a = xtime(a);
+        b >>= 1;
+    }
+    p
+}
+
 fn xtime(b: u8) -> u8 {
     (b << 1) ^ if b & 0x80 != 0 { 0x1b } else { 0 }
 }
 
-/// AES block cipher (encryption direction only: CTR, GCM and QUIC header
-/// protection never need the inverse).
+/// AES block cipher. CTR, GCM and QUIC header protection only encrypt; the
+/// inverse is for TLS 1.2 CBC cipher suites.
 #[derive(Clone)]
 pub struct Aes {
     round_keys: Vec<[u8; 16]>,
@@ -473,6 +536,48 @@ impl Aes {
             xor16(block, &self.round_keys[r]);
         }
     }
+
+    pub fn decrypt_block(&self, block: &mut [u8; 16]) {
+        let n = self.round_keys.len() - 1;
+        xor16(block, &self.round_keys[n]);
+        for r in (0..n).rev() {
+            // InvShiftRows + InvSubBytes
+            let s = *block;
+            for c in 0..4 {
+                for row in 0..4 {
+                    block[4 * ((c + row) % 4) + row] = INV_SBOX[s[4 * c + row] as usize];
+                }
+            }
+            xor16(block, &self.round_keys[r]);
+            if r != 0 {
+                // InvMixColumns
+                for c in 0..4 {
+                    let a = [block[4 * c], block[4 * c + 1], block[4 * c + 2], block[4 * c + 3]];
+                    for i in 0..4 {
+                        block[4 * c + i] = gmul(a[i], 14) ^ gmul(a[(i + 1) % 4], 11) ^ gmul(a[(i + 2) % 4], 13) ^ gmul(a[(i + 3) % 4], 9);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// AES-CBC decryption of whole blocks; padding is left for the caller.
+pub fn aes_cbc_decrypt(aes: &Aes, iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
+    if data.is_empty() || !data.len().is_multiple_of(16) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev = *iv;
+    // Whole blocks only: the length was checked above.
+    for c in data.as_chunks::<16>().0 {
+        let mut b = *c;
+        aes.decrypt_block(&mut b);
+        xor16(&mut b, &prev);
+        out.extend_from_slice(&b);
+        prev = *c;
+    }
+    Some(out)
 }
 
 fn xor16(a: &mut [u8; 16], b: &[u8; 16]) {
@@ -791,6 +896,9 @@ mod tests {
             "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         );
         assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(hex(&sha1(&[b"abc"])), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(hex(&sha1(&[b""])), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(hex(&sha1(&[b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"])), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
         assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
     }
 
@@ -805,6 +913,8 @@ mod tests {
         assert_eq!(hex(&prk), "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
         let okm = hkdf_expand(Hash::Sha256, &prk, &h("f0f1f2f3f4f5f6f7f8f9"), 42);
         assert_eq!(hex(&okm), "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+        // RFC 2202 test case 2
+        assert_eq!(hex(&hmac(Hash::Sha1, b"Jefe", &[b"what do ya want for nothing?"])), "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79");
     }
 
     #[test]
@@ -815,6 +925,23 @@ mod tests {
         let mut b: [u8; 16] = h("00112233445566778899aabbccddeeff").try_into().unwrap();
         Aes::new(&h("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")).unwrap().encrypt_block(&mut b);
         assert_eq!(hex(&b), "8ea2b7ca516745bfeafc49904b496089");
+        // FIPS-197 C.1 / C.3, the inverse cipher
+        let mut b: [u8; 16] = h("69c4e0d86a7b0430d8cdb78070b4c55a").try_into().unwrap();
+        Aes::new(&h("000102030405060708090a0b0c0d0e0f")).unwrap().decrypt_block(&mut b);
+        assert_eq!(hex(&b), "00112233445566778899aabbccddeeff");
+        let mut b: [u8; 16] = h("8ea2b7ca516745bfeafc49904b496089").try_into().unwrap();
+        Aes::new(&h("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")).unwrap().decrypt_block(&mut b);
+        assert_eq!(hex(&b), "00112233445566778899aabbccddeeff");
+    }
+
+    #[test]
+    fn cbc() {
+        // NIST SP 800-38A F.2.2 (CBC-AES128.Decrypt), first two blocks
+        let aes = Aes::new(&h("2b7e151628aed2a6abf7158809cf4f3c")).unwrap();
+        let iv: [u8; 16] = h("000102030405060708090a0b0c0d0e0f").try_into().unwrap();
+        let pt = aes_cbc_decrypt(&aes, &iv, &h("7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2")).unwrap();
+        assert_eq!(hex(&pt), "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
+        assert!(aes_cbc_decrypt(&aes, &iv, &[0u8; 15]).is_none());
     }
 
     #[test]

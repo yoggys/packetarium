@@ -84,7 +84,7 @@ pub struct Initial {
     pub from_server: bool,
 }
 
-fn packet_kind(version: u32, bits: u8) -> &'static str {
+pub fn packet_kind(version: u32, bits: u8) -> &'static str {
     let t = (bits >> 4) & 3;
     // QUIC v2 rotates the type numbers.
     let t = if version == V2 { (t + 3) % 4 } else { t };
