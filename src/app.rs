@@ -654,6 +654,8 @@ pub struct PacketariumApp {
     /// Last check for low system memory, and the last time it dropped packets.
     mem_checked: Instant,
     mem_trimmed: Option<Instant>,
+    /// Report from a crash in the previous run, shown once at start.
+    crash_report: Option<std::path::PathBuf>,
     /// Last settings written to disk, and when the current ones started to differ.
     saved_settings: Settings,
     settings_changed: Option<Instant>,
@@ -773,6 +775,7 @@ impl PacketariumApp {
             focus_frames: 3,
             mem_checked: Instant::now(),
             mem_trimmed: None,
+            crash_report: None,
             saved_settings: Settings::default(),
             settings_changed: None,
             driver: if driver::available() { DriverSetup::Ready } else { DriverSetup::Missing },
@@ -851,12 +854,7 @@ impl PacketariumApp {
         } else if startup.autostart && driver_ready {
             app.start_capture();
         }
-        if let Some(report) = crashed {
-            app.error = Some(format!(
-                "Packetarium closed because of an internal error last time. The details are in {} – please attach that file to a bug report.",
-                report.display()
-            ));
-        }
+        app.crash_report = crashed;
         app
     }
 
@@ -2526,6 +2524,44 @@ impl PacketariumApp {
         }
         if let Some(sid) = open {
             self.open_stream(sid);
+        }
+    }
+
+    /// The app crashed last time: say so once, with the report one click away.
+    fn crash_notice(&mut self, ctx: &egui::Context) {
+        let Some(report) = self.crash_report.clone() else { return };
+        let dump = crate::crash::previous_dump(&report);
+        let mut close = false;
+        // Same look as the help window.
+        let frame = egui::Frame::window(&ctx.global_style())
+            .fill(rgba(14, 15, 36, 248))
+            .stroke(egui::Stroke::new(1.0_f32, with_alpha(theme::ACCENT, 110)))
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(egui::Margin::same(24));
+        let modal = egui::Modal::new(egui::Id::unique("crash_notice")).frame(frame).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.label(RichText::new("Packetarium closed unexpectedly last time").strong().size(16.0).color(theme::BAD));
+            ui.add_space(8.0);
+            ui.label("A report was saved. Please attach it to a bug report so the problem can be fixed:");
+            ui.add_space(4.0);
+            ui.label(RichText::new(report.display().to_string()).monospace().color(theme::WEAK));
+            if dump.exists() {
+                ui.label(RichText::new(dump.display().to_string()).monospace().color(theme::WEAK));
+            }
+            ui.add_space(14.0);
+            // Buttons on the right, the usual place for a dialog's buttons.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Dismiss").clicked() {
+                    close = true;
+                }
+                if ui.button("Open folder").clicked() {
+                    crate::crash::show_in_folder(&report);
+                    close = true;
+                }
+            });
+        });
+        if close || modal.should_close() {
+            self.crash_report = None;
         }
     }
 
@@ -4775,6 +4811,7 @@ impl eframe::App for PacketariumApp {
         self.filter_popup(ctx);
         self.help_window(ctx);
         self.color_rules_window(ctx);
+        self.crash_notice(ctx);
         self.file_drops(ctx);
         titlebar::edges(ctx);
         let closing = self.close_requested || ctx.input(|i| i.viewport().close_requested());
