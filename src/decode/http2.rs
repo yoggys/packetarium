@@ -70,6 +70,11 @@ fn huffman() -> &'static Huffman {
     H.get_or_init(Huffman::build)
 }
 
+/// Decode an HPACK / QPACK Huffman-coded string.
+pub(super) fn huffman_decode(data: &[u8]) -> Option<Vec<u8>> {
+    huffman().decode(data)
+}
+
 /// HPACK decoder state for one direction.
 pub struct Hpack {
     dynamic: VecDeque<(String, String)>,
@@ -83,8 +88,9 @@ impl Default for Hpack {
     }
 }
 
-fn int(b: &[u8], p: &mut usize, prefix: u8) -> Option<usize> {
-    let mask = (1u16 << prefix) as u8 - 1;
+/// An integer with an N-bit prefix (RFC 7541 §5.1; QPACK uses the same form, with prefixes up to 8 bits).
+pub(super) fn int(b: &[u8], p: &mut usize, prefix: u8) -> Option<usize> {
+    let mask = ((1u16 << prefix) - 1) as u8;
     let first = (*b.get(*p)? & mask) as usize;
     *p += 1;
     if first < mask as usize {

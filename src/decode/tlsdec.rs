@@ -1,12 +1,13 @@
 //! Decrypting TLS 1.2 / 1.3 with session keys from a key log file (the
 //! SSLKEYLOGFILE format written by browsers and many TLS libraries). Supports
-//! the AEAD cipher suites (AES-GCM, ChaCha20-Poly1305) that modern TLS uses.
+//! the AEAD cipher suites (AES-GCM, ChaCha20-Poly1305) that modern TLS uses and,
+//! for TLS 1.2, the older AES-CBC suites (with or without encrypt-then-MAC).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use super::tls;
-use crate::crypto::{hkdf_expand_label, tls12_prf, unhex, Aead, Hash};
+use crate::crypto::{aes_cbc_decrypt, hkdf_expand_label, hmac, tls12_prf, unhex, Aead, Aes, Hash};
 
 /// Secrets for one connection, by label.
 #[derive(Clone, Debug, Default)]
@@ -109,39 +110,102 @@ enum Cipher {
     Aes128Gcm,
     Aes256Gcm,
     ChaCha,
+    Aes128Cbc,
+    Aes256Cbc,
 }
 
 impl Cipher {
     fn key_len(self) -> usize {
         match self {
-            Cipher::Aes128Gcm => 16,
+            Cipher::Aes128Gcm | Cipher::Aes128Cbc => 16,
             _ => 32,
         }
     }
     fn aead(self, key: &[u8]) -> Option<Aead> {
         match self {
             Cipher::ChaCha => Aead::chacha(key),
-            _ => Aead::aes_gcm(key),
+            Cipher::Aes128Gcm | Cipher::Aes256Gcm => Aead::aes_gcm(key),
+            Cipher::Aes128Cbc | Cipher::Aes256Cbc => None,
         }
     }
 }
 
+/// The cipher and the PRF / HKDF hash of a cipher suite.
 fn suite(c: u16) -> Option<(Cipher, Hash)> {
     Some(match c {
         0x1301 | 0xc02b | 0xc02f | 0x009c | 0x009e => (Cipher::Aes128Gcm, Hash::Sha256),
         0x1302 | 0xc02c | 0xc030 | 0x009d | 0x009f => (Cipher::Aes256Gcm, Hash::Sha384),
         0x1303 | 0xcca8 | 0xcca9 | 0xccaa => (Cipher::ChaCha, Hash::Sha256),
+        0x002f | 0x0033 | 0x003c | 0x0067 | 0xc009 | 0xc013 | 0xc023 | 0xc027 => (Cipher::Aes128Cbc, Hash::Sha256),
+        0x0035 | 0x0039 | 0x003d | 0x006b | 0xc00a | 0xc014 => (Cipher::Aes256Cbc, Hash::Sha256),
+        0xc024 | 0xc028 => (Cipher::Aes256Cbc, Hash::Sha384),
+        _ => return None,
+    })
+}
+
+/// The record MAC hash of a TLS 1.2 CBC cipher suite.
+fn cbc_mac(c: u16) -> Option<Hash> {
+    Some(match c {
+        0x002f | 0x0035 | 0x0033 | 0x0039 | 0xc009 | 0xc00a | 0xc013 | 0xc014 => Hash::Sha1,
+        0x003c | 0x003d | 0x0067 | 0x006b | 0xc023 | 0xc027 => Hash::Sha256,
+        0xc024 | 0xc028 => Hash::Sha384,
         _ => return None,
     })
 }
 
 fn suite_name(c: u16) -> &'static str {
-    match suite(c) {
-        Some((Cipher::Aes128Gcm, _)) => "AES-128-GCM",
-        Some((Cipher::Aes256Gcm, _)) => "AES-256-GCM",
-        Some((Cipher::ChaCha, _)) => "ChaCha20-Poly1305",
-        None => "unsupported cipher",
+    match (suite(c), cbc_mac(c)) {
+        (Some((Cipher::Aes128Gcm, _)), _) => "AES-128-GCM",
+        (Some((Cipher::Aes256Gcm, _)), _) => "AES-256-GCM",
+        (Some((Cipher::ChaCha, _)), _) => "ChaCha20-Poly1305",
+        (Some((Cipher::Aes128Cbc, _)), Some(Hash::Sha1)) => "AES-128-CBC with HMAC-SHA1",
+        (Some((Cipher::Aes128Cbc, _)), _) => "AES-128-CBC with HMAC-SHA256",
+        (Some((Cipher::Aes256Cbc, _)), Some(Hash::Sha1)) => "AES-256-CBC with HMAC-SHA1",
+        (Some((Cipher::Aes256Cbc, _)), Some(Hash::Sha384)) => "AES-256-CBC with HMAC-SHA384",
+        (Some((Cipher::Aes256Cbc, _)), _) => "AES-256-CBC with HMAC-SHA256",
+        (None, _) => "unsupported cipher",
     }
+}
+
+/// Decrypt and check one TLS 1.2 CBC record: MAC-then-encrypt, or
+/// encrypt-then-MAC (RFC 7366) when that extension was negotiated.
+fn cbc_record(aes: &Aes, mac_hash: Hash, mac_key: &[u8], etm: bool, seq: u64, r: &Record) -> Option<Vec<u8>> {
+    let ml = mac_hash.len();
+    // seq_num + type + version + length, the start of every record MAC.
+    let head = |len: usize| {
+        let mut h = seq.to_be_bytes().to_vec();
+        h.push(r.kind);
+        h.extend_from_slice(&r.version.to_be_bytes());
+        h.extend_from_slice(&u16::try_from(len).ok()?.to_be_bytes());
+        Some(h)
+    };
+    let (iv, rest) = r.body.split_at_checked(16)?;
+    let iv: [u8; 16] = iv.try_into().ok()?;
+    if etm {
+        let (ct, tag) = rest.split_at_checked(rest.len().checked_sub(ml)?)?;
+        if hmac(mac_hash, mac_key, &[&head(16 + ct.len())?, &iv[..], ct]) != tag {
+            return None;
+        }
+        let mut plain = aes_cbc_decrypt(aes, &iv, ct)?;
+        unpad(&mut plain)?;
+        Some(plain)
+    } else {
+        let mut plain = aes_cbc_decrypt(aes, &iv, rest)?;
+        unpad(&mut plain)?;
+        let tag = plain.split_off(plain.len().checked_sub(ml)?);
+        (hmac(mac_hash, mac_key, &[&head(plain.len())?, &plain]) == tag).then_some(plain)
+    }
+}
+
+/// Remove TLS CBC padding: the last byte is the count, and every padding byte has that value.
+fn unpad(b: &mut Vec<u8>) -> Option<()> {
+    let n = *b.last()? as usize;
+    let start = b.len().checked_sub(n + 1)?;
+    if b[start..].iter().any(|&x| x as usize != n) {
+        return None;
+    }
+    b.truncate(start);
+    Some(())
 }
 
 /// Keys for one direction of a TLS 1.3 connection.
@@ -164,8 +228,17 @@ fn nonce(iv: &[u8; 12], seq: u64) -> [u8; 12] {
     n
 }
 
+struct Hellos {
+    client_random: Vec<u8>,
+    server_random: Vec<u8>,
+    cipher: u16,
+    version: u16,
+    /// The server agreed to encrypt-then-MAC (only matters for CBC suites).
+    etm: bool,
+}
+
 /// Find the Client Hello random, Server Hello random, cipher and version.
-fn hellos(client: &[u8], server: &[u8]) -> Result<(Vec<u8>, Vec<u8>, u16, u16), String> {
+fn hellos(client: &[u8], server: &[u8]) -> Result<Hellos, String> {
     let chs = tls::plaintext_handshake(client);
     let ch = tls::handshake_messages(&chs).into_iter().find(|m| m.0 == 1).ok_or("no Client Hello at the start of the connection")?;
     let client_random = ch.1.get(2..34).ok_or("truncated Client Hello")?.to_vec();
@@ -173,7 +246,7 @@ fn hellos(client: &[u8], server: &[u8]) -> Result<(Vec<u8>, Vec<u8>, u16, u16), 
     let sh_msg = tls::handshake_messages(&shs).into_iter().find(|m| m.0 == 2).ok_or("no Server Hello")?;
     let server_random = sh_msg.1.get(2..34).ok_or("truncated Server Hello")?.to_vec();
     let sh = tls::parse_server_hello(sh_msg.1).ok_or("unreadable Server Hello")?;
-    Ok((client_random, server_random, sh.cipher, sh.version))
+    Ok(Hellos { client_random, server_random, cipher: sh.cipher, version: sh.version, etm: sh.extensions.contains(&0x0016) })
 }
 
 /// A short label for an error from [`decrypt`], and what the user can do about it.
@@ -184,7 +257,9 @@ pub fn explain(err: &str) -> (&'static str, &'static str) {
             "Only connections opened while keys were being logged can be decrypted. Restart the browser after turning key logging on, then reload the page.",
         )
     } else if err.starts_with("cipher suite") {
-        ("unsupported cipher", "Only AES-GCM and ChaCha20-Poly1305 cipher suites can be decrypted.")
+        ("unsupported cipher", "Only AES-GCM, AES-CBC and ChaCha20-Poly1305 cipher suites can be decrypted.")
+    } else if err.contains("can't be decrypted, only TLS 1.2 and 1.3") {
+        ("old TLS version", "Only TLS 1.2 and 1.3 connections can be decrypted.")
     } else if err.starts_with("no Client Hello") || err.starts_with("no Server Hello") || err.starts_with("truncated") {
         (
             "handshake missing",
@@ -202,12 +277,15 @@ pub fn explain(err: &str) -> (&'static str, &'static str) {
 
 /// Decrypt a connection given both directions' reassembled bytes.
 pub fn decrypt(client: &[u8], server: &[u8], keys: &KeyLog) -> Result<Decrypted, String> {
-    let (cr, sr, cipher_id, version) = hellos(client, server)?;
+    let Hellos { client_random: cr, server_random: sr, cipher: cipher_id, version, etm } = hellos(client, server)?;
+    if version < 0x0303 {
+        return Err(format!("{} can't be decrypted, only TLS 1.2 and 1.3", tls::version_name(version)));
+    }
     let secrets = keys
         .get(&cr)
         .ok_or_else(|| format!("no key for this connection in the key log (client random {}…)", &crate::crypto::hex(&cr)[..16]))?;
     let (cipher, hash) = suite(cipher_id)
-        .ok_or_else(|| format!("cipher suite 0x{cipher_id:04x} can't be decrypted (only AES-GCM and ChaCha20-Poly1305)"))?;
+        .ok_or_else(|| format!("cipher suite 0x{cipher_id:04x} can't be decrypted (only AES-GCM, AES-CBC and ChaCha20-Poly1305)"))?;
     let mut out = Decrypted { version, cipher: cipher_id, ..Default::default() };
     if version == 0x0304 {
         for (from_client, data) in [(true, client), (false, server)] {
@@ -253,6 +331,40 @@ pub fn decrypt(client: &[u8], server: &[u8], keys: &KeyLog) -> Result<Decrypted,
                         }
                     }
                     23 => out.data.push((from_client, r.offset, plain)),
+                    _ => {}
+                }
+            }
+        }
+    } else if let Some(mac_hash) = cbc_mac(cipher_id) {
+        let master = secrets.master.as_ref().ok_or("the key log has no master secret for this connection")?;
+        let (ml, kl) = (mac_hash.len(), cipher.key_len());
+        let mut seed = sr.clone();
+        seed.extend_from_slice(&cr);
+        // TLS 1.2 CBC: MAC keys then encryption keys; IVs travel in each record.
+        let kb = tls12_prf(hash, master, b"key expansion", &seed, 2 * ml + 2 * kl);
+        for (from_client, data) in [(true, client), (false, server)] {
+            let (mac_key, key) =
+                if from_client { (&kb[..ml], &kb[2 * ml..2 * ml + kl]) } else { (&kb[ml..2 * ml], &kb[2 * ml + kl..2 * ml + 2 * kl]) };
+            let aes = Aes::new(key).ok_or("bad key")?;
+            let mut seq = 0u64;
+            let mut encrypted = false;
+            for r in records(data) {
+                if r.kind == 20 {
+                    encrypted = true;
+                    continue;
+                }
+                if !encrypted {
+                    continue;
+                }
+                let Some(plain) = cbc_record(&aes, mac_hash, mac_key, etm, seq, &r) else {
+                    out.problem =
+                        Some(format!("a {} record didn't decrypt (sequence {seq})", if from_client { "client" } else { "server" }));
+                    break;
+                };
+                seq += 1;
+                match r.kind {
+                    23 => out.data.push((from_client, r.offset, plain)),
+                    22 => out.handshake[usize::from(!from_client)].extend_from_slice(&plain),
                     _ => {}
                 }
             }
@@ -375,6 +487,118 @@ mod tests {
         assert!(String::from_utf8_lossy(&resp).ends_with(r#"{"hello":"world","path":"/hello?x=1"}"#));
         assert!(decrypt(&client, &server, &KeyLog::default()).is_err());
     }
+
+    /// A real TLS 1.2 ECDHE-ECDSA-AES128-SHA (0xc009), encrypt-then-MAC negotiated: OpenSSL 3.5 on both ends, with its key log line.
+    #[test]
+    fn cbc_sha1_encrypt_then_mac() {
+        let client = unhex(concat!(
+            "16030100990100009503035c5967dd8151794e357d6fd9d2f67d313310cb8e1c341842f108ae9a7fe7f2f4000002c009",
+            "0100006aff010001000000000d000b0000086362632e74657374000b000403000102000a000c000a001d0017001e0018",
+            "00190016000000170000000d0030002e040305030603080708080809080a080b08040805080604010501060103030203",
+            "030102010302020204020502060216030300251000002120d478661d0f41e0f75990ac7bb1ec43b8d1bb74189accee12",
+            "e11b10594744b02d1403030001011603030044660abee841e95f862b27608967785dff46f359624d4172a86fc6a0c8d3",
+            "69e94a78de7ddda83c7b4feae73eea743de3ea2edc239e5800fa41eb4121a3cd156bf7c7a4dea01703030054b2aab8d8",
+            "75fb5e0f18b1af373089c91c5ffd1a2a63735d4de32e4fa9bf2d7dc69bc04c1a24f33e15dfbf0852c00c2451301fde69",
+            "fba86be59d5ef4de843100c1f45ca0ec3de1b52e842bde87255290b9b283df88",
+        ))
+        .unwrap();
+        let server = unhex(concat!(
+            "16030300610200005d03033a0c1a7dbf00d7b192720c613058eb1f6088a96142b1f3b33753891e0f4adf8e2048605d03",
+            "d4afc14296255a70c4b3c688ea472f2ceb3a44f481e62a0dbbc5e593c009000015ff01000100000b0004030001020016",
+            "000000170000160303019d0b0001990001960001933082018f30820136a00302010202147fdd55f234445df7f93a339f",
+            "e9652835735ef8b9300a06082a8648ce3d04030230133111300f06035504030c086362632e74657374301e170d323631",
+            "3230313232313130345a170d3236313233313232313130345a30133111300f06035504030c086362632e746573743059",
+            "301306072a8648ce3d020106082a8648ce3d03010703420004d94e60746254c95409af1ee0ed6822e6a888ae9ca69552",
+            "fe5897fbb47d1d95b7d9c1c458b949aff446a3946fcc1c6377fb4803dce6236cf05389adc1e2bc3a10a3683066301d06",
+            "03551d0e041604142343929274e62cc3fad91b5dd5d5fb792dfcfe7a301f0603551d230418301680142343929274e62c",
+            "c3fad91b5dd5d5fb792dfcfe7a300f0603551d130101ff040530030101ff30130603551d11040c300a82086362632e74",
+            "657374300a06082a8648ce3d0403020347003044022034609d9280ac27c843a306fec4b5eca0b7141df3f37c8eaf8bec",
+            "1dd9b8b61da502205ec1cdf4a20f7bd4579a9b5dd3dffac01e8ee63dc3e0aedd2f5b338935e1a44a16030300730c0000",
+            "6f03001d202ee01937fc52e1e4600613afb92f57089fcd2d3de918f89a45c805195afaa000040300473045022100b175",
+            "b13047d0785450415d2318989eaadb4ea1f298dbedcbdd2a3acd420627cb0220624093a4364c06730457d75e10ccc5df",
+            "2a657bc16aff784d5fda54bb1ede319716030300040e0000001403030001011603030044e5ab11e1114dfd01a7f22318",
+            "7cb98c73313ad6d1ccaf30213b47950fc3efdf8ee64637c167c21d2ecd01c0a0730ae11ba9f8e561c2e76ecf7ef78fac",
+            "15f69bdb4bfc15ea1703030064ee70e922e0072fb4501123b3cff5a502b27dac07d7a582f91847bf6d72aff44e7a1d69",
+            "4482ffd5f5c56b13cb7c65976784cca62073b555dc8c2d6f34b1f7a30efbf8410a23f449780aac4318ccffd439d485ea",
+            "7c4a0b6706f79719f3e186f53146c030dc",
+        ))
+        .unwrap();
+        let keys = KeyLog::parse("CLIENT_RANDOM 5c5967dd8151794e357d6fd9d2f67d313310cb8e1c341842f108ae9a7fe7f2f4 65bab3d4bf042fc3ed8e58524e25849783668d83137f60441acb165313183a16caa5312a3cd937a545d2abd91f8d2e13\n");
+        let hello = hellos(&client, &server).unwrap();
+        assert_eq!((hello.version, hello.cipher, hello.etm), (0x0303, 0xc009, true));
+        let d = decrypt(&client, &server, &keys).unwrap();
+        assert!(d.problem.is_none(), "{:?}", d.problem);
+        let req: Vec<u8> = d.data.iter().filter(|x| x.0).flat_map(|x| x.2.clone()).collect();
+        let resp: Vec<u8> = d.data.iter().filter(|x| !x.0).flat_map(|x| x.2.clone()).collect();
+        assert_eq!(req, b"GET /cbc HTTP/1.1\r\nHost: cbc.test\r\n\r\n");
+        assert_eq!(resp, b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nhello via cbc");
+        // The server's Finished was decrypted too (a handshake message of type 20).
+        assert!(tls::handshake_messages(&d.handshake[1]).iter().any(|m| m.0 == 20));
+        // One flipped bit in the response record fails its MAC: nothing is shown from it.
+        let mut bad = server.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        let d = decrypt(&client, &bad, &keys).unwrap();
+        assert!(d.problem.as_deref().is_some_and(|p| p.starts_with("a server record didn't decrypt")), "{:?}", d.problem);
+        assert!(d.data.iter().all(|x| x.0));
+    }
+
+    /// A real TLS 1.2 ECDHE-ECDSA-AES256-SHA384 (0xc024), no encrypt-then-MAC: OpenSSL 3.5 on both ends, with its key log line.
+    #[test]
+    fn cbc_sha384_mac_then_encrypt() {
+        let client = unhex(concat!(
+            "16030100950100009103035a4582bdfa005f68e751f092e7d3210de4011c8e419bbdf3ff3202c12b75f446000002c024",
+            "01000066ff010001000000000d000b0000086362632e74657374000b000403000102000a000c000a001d0017001e0018",
+            "001900170000000d0030002e040305030603080708080809080a080b0804080508060401050106010303020303010201",
+            "03020202040205020602160303002510000021200fb422ac8422f1b2a3ec57b02d87d0a4026b718eebc67803d5fa103c",
+            "a80b9c2314030300010116030300609a602eb9d1b7d5b5377fe9895f9908202d449d83f7dab1560db04b5ee762da834c",
+            "ca41aaec7c39eeb6a7d46014e4d3053a69497bda6630ad4ffe2e42939e663aea504677f8d6d6a59dc6fee04fc6f0cc73",
+            "0508f1a3f1cdc43d0db64ce355ce1317030300709763551f4966d491954cc254deaa817bbf67fd65b0c997b714d85533",
+            "d43aea94f8d64d2af6d4361fd4b3777528aaaefd0ee20e46f0b0ac97d30eb815159153b99a5253aba3bc6eaa8c0fab23",
+            "b12e780be96865105774e58218e754d931725d38dc114389e3e6afffa4f119fa365e4079",
+        ))
+        .unwrap();
+        let server = unhex(concat!(
+            "160303005d020000590303b6dfffc780d8acd14cec28ff278ee21969ff74a4dd63348043a47060cb15b8452038f7611b",
+            "f2ff0799ad27acd0c73b3607906d47c7a98a820dc422ad061d6492efc024000011ff01000100000b0004030001020017",
+            "0000160303019d0b0001990001960001933082018f30820136a00302010202147fdd55f234445df7f93a339fe9652835",
+            "735ef8b9300a06082a8648ce3d04030230133111300f06035504030c086362632e74657374301e170d32363132303132",
+            "32313130345a170d3236313233313232313130345a30133111300f06035504030c086362632e74657374305930130607",
+            "2a8648ce3d020106082a8648ce3d03010703420004d94e60746254c95409af1ee0ed6822e6a888ae9ca69552fe5897fb",
+            "b47d1d95b7d9c1c458b949aff446a3946fcc1c6377fb4803dce6236cf05389adc1e2bc3a10a3683066301d0603551d0e",
+            "041604142343929274e62cc3fad91b5dd5d5fb792dfcfe7a301f0603551d230418301680142343929274e62cc3fad91b",
+            "5dd5d5fb792dfcfe7a300f0603551d130101ff040530030101ff30130603551d11040c300a82086362632e7465737430",
+            "0a06082a8648ce3d0403020347003044022034609d9280ac27c843a306fec4b5eca0b7141df3f37c8eaf8bec1dd9b8b6",
+            "1da502205ec1cdf4a20f7bd4579a9b5dd3dffac01e8ee63dc3e0aedd2f5b338935e1a44a16030300720c00006e03001d",
+            "20e9e0fb5d985986d92967e4b81459da46c986eb32cd38532f5219dbde4bca7a0d04030046304402205743e14805d9f7",
+            "dcd8e990779313204b4d4cce69f712ecba88f9471f78d02c9a02203026f51e40c549c23f9896e2e15294dfcc37695f47",
+            "4390b34af210180e5e0d1316030300040e0000001403030001011603030060ca455ab8c60a613718724bda5a047c7608",
+            "8c08aaa7c34646f1a043edf3a2d8ce2dbb5d24ea73f0c6de195dc5d953f613847e8d57ccccada6db0acda6e1cea761af",
+            "2408e2e1b969eb200cf59f24b329d531e1d43186d6df8bb6fc08bcec73efe71703030080dc8e5f9020febdf33a93d357",
+            "0078ae3de4a29a801d9047bb4788f2b543f355464d0f600bce64afa46da5fd22af9e6a27c288865ee85a60fa5275d7af",
+            "9a4005fed7fb3ce243d438a70b29fb10c19e0508ab93654e5a7422144d198f396944e23ad81d5101f05b3c4b61bcb957",
+            "a87312796948d68461922c26ee327bd4989ad701",
+        ))
+        .unwrap();
+        let keys = KeyLog::parse("CLIENT_RANDOM 5a4582bdfa005f68e751f092e7d3210de4011c8e419bbdf3ff3202c12b75f446 22e2ee34b7cf91b125eaed1cc617066345031a2efe71ca8f6856babae13cb03c2aaddf152e9892aae1d2b0a6dfe48e18\n");
+        let hello = hellos(&client, &server).unwrap();
+        assert_eq!((hello.version, hello.cipher, hello.etm), (0x0303, 0xc024, false));
+        let d = decrypt(&client, &server, &keys).unwrap();
+        assert!(d.problem.is_none(), "{:?}", d.problem);
+        let req: Vec<u8> = d.data.iter().filter(|x| x.0).flat_map(|x| x.2.clone()).collect();
+        let resp: Vec<u8> = d.data.iter().filter(|x| !x.0).flat_map(|x| x.2.clone()).collect();
+        assert_eq!(req, b"GET /cbc HTTP/1.1\r\nHost: cbc.test\r\n\r\n");
+        assert_eq!(resp, b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nhello via cbc");
+        // The server's Finished was decrypted too (a handshake message of type 20).
+        assert!(tls::handshake_messages(&d.handshake[1]).iter().any(|m| m.0 == 20));
+        // One flipped bit in the response record fails its MAC: nothing is shown from it.
+        let mut bad = server.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        let d = decrypt(&client, &bad, &keys).unwrap();
+        assert!(d.problem.as_deref().is_some_and(|p| p.starts_with("a server record didn't decrypt")), "{:?}", d.problem);
+        assert!(d.data.iter().all(|x| x.0));
+    }
 }
 
 #[cfg(test)]
@@ -386,7 +610,8 @@ mod explain_tests {
         let e = decrypt(b"", b"", &KeyLog::default()).expect_err("no handshake");
         assert_eq!(explain(&e).0, "handshake missing");
         assert_eq!(explain("no key for this connection in the key log (client random 00…)").0, "no key");
-        assert_eq!(explain("cipher suite 0x002f can't be decrypted (only AES-GCM and ChaCha20-Poly1305)").0, "unsupported cipher");
+        assert_eq!(explain("cipher suite 0x000a can't be decrypted (only AES-GCM, AES-CBC and ChaCha20-Poly1305)").0, "unsupported cipher");
+        assert_eq!(explain("TLS 1.1 can't be decrypted, only TLS 1.2 and 1.3").0, "old TLS version");
         assert_eq!(explain("the key log has no master secret for this connection").0, "keys incomplete");
         assert_eq!(explain("something else").0, "failed");
     }

@@ -14,7 +14,7 @@ use egui_extras::{Column, TableBuilder};
 use crate::assoc;
 use crate::capture::{self, CaptureEvent, CaptureHandle, DeviceInfo};
 use crate::clock;
-use crate::decode::{self, frames, human_bytes, json::Json, tlsdec, Section};
+use crate::decode::{self, frames, human_bytes, json::Json, quicdec, tlsdec, Section};
 use crate::driver;
 use crate::elevation;
 use crate::export;
@@ -280,6 +280,16 @@ struct DecState {
 /// The stream to show: its decrypted copy when there is one.
 fn view_stream<'a>(streams: &'a StreamTable, decrypted: &'a HashMap<usize, DecState>, sid: usize) -> &'a Stream {
     decrypted.get(&sid).and_then(|d| d.result.as_ref().ok()).map(|(s, _)| s).unwrap_or(&streams.streams[sid])
+}
+
+/// The server's first certificate in a decrypted handshake, described.
+fn server_certificate(server_handshake: &[u8], tls13: bool) -> Option<String> {
+    decode::tls::handshake_messages(server_handshake)
+        .into_iter()
+        .filter(|m| m.0 == 11)
+        .flat_map(|m| decode::tls::certificates(m.1, tls13))
+        .next()
+        .map(|c| c.describe())
 }
 
 /// The Find bar (Ctrl+F): matches across packets or streams.
@@ -1847,7 +1857,7 @@ impl PacketariumApp {
                                 ui.label(format!("Keys for {} connections (re-read when the file changes)", k.keys.len()));
                             }
                             None => {
-                                ui.label("HTTPS is encrypted. With the session keys that browsers and many apps can log, Packetarium decrypts it (TLS 1.2 / 1.3, HTTP/1 and HTTP/2).");
+                                ui.label("HTTPS is encrypted. With the session keys that browsers and many apps can log, Packetarium decrypts it (TLS 1.2 / 1.3 and QUIC: HTTP/1, HTTP/2 and HTTP/3).");
                             }
                         }
                         ui.separator();
@@ -3710,8 +3720,9 @@ impl PacketariumApp {
     fn ensure_decrypted(&mut self, sid: usize) {
         let Some(k) = &self.keylog else { return };
         let Some(s) = self.streams.streams.get(sid) else { return };
+        let quic = s.app == Some("quic");
         let first_client = s.chunks.iter().find(|c| c.from_client).map(|c| c.data.as_slice()).unwrap_or(&[]);
-        if s.app != Some("tls") && !decode::tls::looks_like_tls(first_client) {
+        if !quic && s.app != Some("tls") && !decode::tls::looks_like_tls(first_client) {
             return;
         }
         let key = (s.version, k.generation);
@@ -3720,25 +3731,34 @@ impl PacketariumApp {
                 return;
             }
         }
-        let side = |client: bool| -> Vec<u8> {
-            s.chunks.iter().filter(|c| c.from_client == client).flat_map(|c| c.data.iter().copied()).collect()
+        let result = if quic {
+            let datagrams: Vec<(bool, f64, &[u8])> = s.chunks.iter().map(|c| (c.from_client, c.ts, c.data.as_slice())).collect();
+            quicdec::decrypt(&datagrams, &k.keys).map(|d| {
+                let mut info = d.summary();
+                if let Some(p) = &d.problem {
+                    info.push_str(&format!("\nNot everything decrypted: {p}"));
+                }
+                if let Some(c) = server_certificate(&d.handshake[1], true) {
+                    info.push_str(&format!("\n\nServer certificate\n{c}"));
+                }
+                let h3 = d.alpn.as_deref().is_some_and(|a| a.starts_with("h3"));
+                (s.quic_copy(&d.pieces, h3, k.generation), info)
+            })
+        } else {
+            let side = |client: bool| -> Vec<u8> {
+                s.chunks.iter().filter(|c| c.from_client == client).flat_map(|c| c.data.iter().copied()).collect()
+            };
+            tlsdec::decrypt(&side(true), &side(false), &k.keys).map(|d| {
+                let mut info = d.summary();
+                if let Some(p) = &d.problem {
+                    info.push_str(&format!("\nStopped early: {p}"));
+                }
+                if let Some(c) = server_certificate(&d.handshake[1], d.version == 0x0304) {
+                    info.push_str(&format!("\n\nServer certificate\n{c}"));
+                }
+                (s.decrypted_copy(&d.data, k.generation), info)
+            })
         };
-        let result = tlsdec::decrypt(&side(true), &side(false), &k.keys).map(|d| {
-            let mut info = d.summary();
-            if let Some(p) = &d.problem {
-                info.push_str(&format!("\nStopped early: {p}"));
-            }
-            let tls13 = d.version == 0x0304;
-            let certs: Vec<_> = decode::tls::handshake_messages(&d.handshake[1])
-                .into_iter()
-                .filter(|m| m.0 == 11)
-                .flat_map(|m| decode::tls::certificates(m.1, tls13))
-                .collect();
-            if let Some(c) = certs.first() {
-                info.push_str(&format!("\n\nServer certificate\n{}", c.describe()));
-            }
-            (s.decrypted_copy(&d.data, k.generation), info)
-        });
         self.decrypted.insert(sid, DecState { key, at: Instant::now(), result });
     }
 
@@ -4009,13 +4029,9 @@ impl PacketariumApp {
                         let hover = if advice.is_empty() { e.clone() } else { format!("{e}\n\n{advice}") };
                         chip(ui, format!("not decrypted: {short}"), theme::WARN).on_hover_text(hover);
                     }
-                    None if s.app == Some("tls") => {
-                        chip(ui, "encrypted · no key log", theme::WEAK).on_hover_text("Load a TLS key log (HTTPS keys ▾) to read this connection");
-                    }
-                    None if s.app == Some("quic") => {
-                        chip(ui, "encrypted (QUIC)", theme::WEAK).on_hover_text(
-                            "QUIC (HTTP/3) can't be decrypted yet: only its server name and ALPN are readable. To read this traffic, turn QUIC off in the browser so it uses TLS over TCP, which a key log can decrypt.",
-                        );
+                    None if matches!(s.app, Some("tls" | "quic")) => {
+                        chip(ui, "encrypted · no key log", theme::WEAK)
+                            .on_hover_text("Load a TLS key log (HTTPS keys ▾) to read this connection. Browsers log the keys of QUIC (HTTP/3) connections there too.");
                     }
                     None => {}
                 }
@@ -4058,7 +4074,7 @@ impl PacketariumApp {
                     if ui.button("Copy").on_hover_text("Copy the whole conversation (or decoded view) as text").clicked() {
                         copy = true;
                     }
-                    if matches!(view_stream(&self.streams, &self.decrypted, sid).app, Some("http" | "http2"))
+                    if matches!(view_stream(&self.streams, &self.decrypted, sid).app, Some("http" | "http2" | "h3"))
                         && ui
                             .button("Copy as curl")
                             .on_hover_text("Copy each HTTP request as a curl command (bash / zsh quoting)")
@@ -4100,10 +4116,14 @@ impl PacketariumApp {
             let raw = &self.streams.streams[sid];
             let https = raw.app == Some("tls") || raw.server.1 == 443;
             let s = view_stream(&self.streams, &self.decrypted, sid);
-            let side = |client: bool| -> Vec<u8> {
-                s.chunks.iter().filter(|c| c.from_client == client).flat_map(|c| c.data.iter().copied()).collect()
+            let cmds: Vec<String> = if s.app == Some("h3") {
+                decode::h3::requests(s).iter().filter_map(|m| decode::curl::command(m, true, &s.server_label())).collect()
+            } else {
+                let side = |client: bool| -> Vec<u8> {
+                    s.chunks.iter().filter(|c| c.from_client == client).flat_map(|c| c.data.iter().copied()).collect()
+                };
+                decode::curl::commands(&side(true), &side(false), https, &s.server_label())
             };
-            let cmds = decode::curl::commands(&side(true), &side(false), https, &s.server_label());
             if cmds.is_empty() {
                 self.status = "No HTTP requests in this conversation".into();
             } else {

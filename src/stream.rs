@@ -242,6 +242,8 @@ pub struct Stream {
     pub health: TcpHealth,
     /// Program that owns the connection (live capture only).
     pub process: Option<std::sync::Arc<str>>,
+    /// In a decrypted QUIC copy, the QUIC stream id of each chunk; empty otherwise.
+    pub quic_ids: Vec<u64>,
     dirs: [DirState; 2],
 }
 
@@ -313,6 +315,7 @@ impl Stream {
             version: self.version.wrapping_add(salt.wrapping_mul(1 << 40)),
             health: self.health.clone(),
             process: self.process.clone(),
+            quic_ids: Vec::new(),
             dirs: [DirState::default(), DirState::default()],
         };
         let version = out.version;
@@ -328,6 +331,20 @@ impl Stream {
         } else {
             "tls"
         });
+        out
+    }
+
+    /// A copy holding a decrypted QUIC connection: one chunk per piece of
+    /// stream data, its QUIC stream id in `quic_ids`. `h3` marks HTTP/3.
+    pub fn quic_copy(&self, pieces: &[crate::decode::quicdec::Piece], h3: bool, salt: u64) -> Stream {
+        let mut out = self.decrypted_copy(&[], salt);
+        let version = out.version;
+        for p in pieces.iter().filter(|p| !p.data.is_empty()) {
+            out.push_data(p.from_client, vec![(p.ts, 0, p.data.clone(), 0)], false);
+            out.quic_ids.push(p.stream);
+        }
+        out.version = version;
+        out.app = Some(if h3 { "h3" } else { "quic" });
         out
     }
 
@@ -591,6 +608,7 @@ impl StreamTable {
                     version: 0,
                     health: TcpHealth::default(),
                     process: None,
+                    quic_ids: Vec::new(),
                     dirs: [DirState::default(), DirState::default()],
                 });
                 self.map.insert(key, id);

@@ -361,6 +361,9 @@ fn split_dir(
 /// WebSocket connections are split into WebSocket messages (unmasked and
 /// decompressed); `infl` / `raw` decompress gzip bodies and WebSocket data.
 pub fn split_stream(s: &Stream, infl: Inflater, raw: RawInflaterFactory) -> MessageList {
+    if !s.quic_ids.is_empty() {
+        return super::h3::message_list(s, infl);
+    }
     let mut ml = MessageList::default();
     let mut ranges: [Vec<Range<usize>>; 2] = [Vec::new(), Vec::new()];
     for c in &s.chunks {

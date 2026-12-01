@@ -33,10 +33,11 @@ follow conversations and read the data inside them.
   - **Conversation** – both directions in one colour-coded view, with runs of binary bytes collapsed so the readable parts stand out.
   - **Decoded** – HTTP requests and responses paired up (chunked and gzip / deflate / brotli bodies decoded, JSON pretty-printed, forms decoded), DNS queries and answers, TLS handshake details. **Copy as curl** turns each HTTP request into a command you can replay.
   - **Hex** – the whole conversation, coloured by direction.
-- **Protocols** – Ethernet, VLAN, ARP, IPv4/IPv6, TCP, UDP, ICMP (echo ids, the packet an error refers to), DNS / mDNS / LLMNR, DHCP, NTP, SSDP, NetBIOS names, HTTP/1.x, TLS and QUIC.
+- **Protocols** – Ethernet, VLAN, ARP, IPv4/IPv6, TCP, UDP, ICMP (echo ids, the packet an error refers to), DNS / mDNS / LLMNR, DHCP, NTP, SSDP, NetBIOS names, HTTP/1.x, HTTP/2, HTTP/3, TLS and QUIC.
 - **TLS & QUIC details** – Client/Server Hello, server names, ALPN, JA3 / JA3S / JA4 fingerprints and the certificate chain (subject, issuer, validity, alternative names, key, SHA-256). QUIC Initial packets are decrypted (their keys are public), so QUIC server names show up too.
-- **HTTPS decryption** – load a TLS key log file (the `SSLKEYLOGFILE` format browsers and many apps can write; **HTTPS keys ▾ → Make browsers log their keys** sets it up on Windows) and TLS 1.2 / 1.3 connections using AES-GCM or ChaCha20-Poly1305 are decrypted: their requests, responses, WebSocket messages and certificates show up like plain traffic. A connection that can't be decrypted says why (no key, unsupported cipher, handshake not captured).
+- **HTTPS decryption** – load a TLS key log file (the `SSLKEYLOGFILE` format browsers and many apps can write; **HTTPS keys ▾ → Make browsers log their keys** sets it up on Windows) and TLS 1.2 / 1.3 connections (AES-GCM, ChaCha20-Poly1305, and for TLS 1.2 also AES-CBC) and QUIC connections are decrypted: their requests, responses, WebSocket messages and certificates show up like plain traffic. A connection that can't be decrypted says why (no key, unsupported cipher, handshake not captured).
 - **HTTP/2** – frames and HPACK-compressed headers are decoded; each stream's request and response appear in the Decoded and Messages tabs, and gRPC payloads are split into Protobuf messages.
+- **HTTP/3** – decrypted QUIC connections are put back together stream by stream (reordering, retransmissions and key updates handled); HTTP/3 requests and responses, with their QPACK-compressed headers, appear in the Decoded and Messages tabs like HTTP/2.
 - **WebSocket** – upgraded connections are split into WebSocket messages: unmasked, joined from fragments and decompressed.
 - **Binary formats** – Protobuf (without a schema), MessagePack, CBOR, BSON, gzip / zlib and base64 inside messages and packets are recognised and shown as a JSON tree.
 - **Programs** – during a live capture each connection is matched to the program that owns it (Windows and Linux): a *Program* column, `process == game.exe` filters and a per-program overview.
@@ -197,8 +198,7 @@ packetarium --no-admin-prompt              don't ask for administrator rights (W
 
 ## Limitations
 
-- Encrypted traffic shows only handshake details unless a key log with that connection's keys is loaded. QUIC (HTTP/3) payloads and TLS CBC cipher suites are not decrypted.
-- HTTP/3 is not decoded.
+- Encrypted traffic shows only handshake details unless a key log with that connection's keys is loaded. TLS 1.0 / 1.1 connections and QUIC 0-RTT data aren't decrypted, and HTTP/3 server push isn't decoded.
 - By default everything is kept in memory. For long captures, set a limit under the capture **Options ▾** (older packets can be saved to rolling `.pcap` files) or use a capture filter.
 
 ## Development
@@ -219,7 +219,7 @@ Every push is checked by [CI](.github/workflows/ci.yml): formatting, lints, test
 | `src/packet.rs` | link / IP / TCP / UDP / ICMP / ARP parsing, protocol detection, learned names |
 | `src/stream.rs` | conversations and TCP reassembly |
 | `src/filter.rs` | filter language: parser, evaluator, capture-filter translation |
-| `src/decode/` | HTTP, DNS, TLS, QUIC, WebSocket, certificates, local-network protocols, binary formats, JSON, message framing |
+| `src/decode/` | HTTP, HTTP/2, HTTP/3, DNS, TLS, QUIC (and their decryption), WebSocket, certificates, local-network protocols, binary formats, JSON, message framing |
 | `src/crypto.rs` | hashes, HKDF, TLS PRF, AES-GCM and ChaCha20-Poly1305 (QUIC Initial packets, HTTPS decryption) |
 | `src/overview.rs`, `src/export.rs` | statistics and `.pcap` export |
 | `src/procs.rs`, `src/search.rs` | connection → program mapping, Find |
