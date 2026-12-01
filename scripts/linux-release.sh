@@ -5,7 +5,7 @@
 #   bash scripts/linux-release.sh packetarium-v0.0.2-linux-x86_64
 #
 # Writes <name>.tar.gz and <name>.AppImage here. Needs a C compiler, flex,
-# bison, curl and the GTK 3 development packages. Used by the release and
+# bison, curl, desktop-file-utils and the GTK 3 development packages. Used by the release and
 # nightly workflows.
 set -euo pipefail
 cd "$(dirname "$0")/.."

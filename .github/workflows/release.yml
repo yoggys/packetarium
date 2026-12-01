@@ -64,7 +64,7 @@ jobs:
         with:
           ref: ${{ env.TAG }}
       - name: System libraries
-        run: sudo apt-get update && sudo apt-get install -y flex bison libgtk-3-dev libxkbcommon-dev
+        run: sudo apt-get update && sudo apt-get install -y flex bison desktop-file-utils libgtk-3-dev libxkbcommon-dev
       - uses: dtolnay/rust-toolchain@stable
       - name: Build and package (.tar.gz and AppImage)
         run: bash scripts/linux-release.sh packetarium-${{ env.TAG }}-linux-x86_64
