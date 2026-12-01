@@ -56,6 +56,45 @@ pub struct CaptureHandle {
     pub rx: Receiver<CaptureEvent>,
     thread: Option<JoinHandle<()>>,
     pub source: String,
+    /// Set when reading a file, to show how far along it is.
+    pub progress: Option<FileProgress>,
+}
+
+/// How much of a capture file the app has taken in. Counted as packets
+/// arrive in the app (reading the file itself runs ahead), and record headers
+/// aren't visible through the capture library, so their size is estimated:
+/// exact for .pcap, close for .pcapng.
+pub struct FileProgress {
+    size: u64,
+    done: u64,
+    record_overhead: u64,
+    pad_to_4: bool,
+}
+
+impl FileProgress {
+    fn new(path: &str) -> Self {
+        let size = std::fs::metadata(path).map_or(0, |m| m.len());
+        let mut magic = [0u8; 4];
+        let _ = std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic));
+        let pcapng = magic == [0x0a, 0x0d, 0x0d, 0x0a];
+        // .pcap: 24-byte file header, 16 bytes per record. .pcapng: 32-byte packet
+        // blocks with data padded to 4 bytes.
+        FileProgress { size, done: if pcapng { 0 } else { 24 }, record_overhead: if pcapng { 32 } else { 16 }, pad_to_4: pcapng }
+    }
+
+    /// A packet with `captured` bytes of data was taken in.
+    pub fn add(&mut self, captured: usize) {
+        let mut n = captured as u64;
+        if self.pad_to_4 {
+            n = n.div_ceil(4) * 4;
+        }
+        self.done += n + self.record_overhead;
+    }
+
+    /// 0.0 to 1.0.
+    pub fn fraction(&self) -> f32 {
+        (self.done as f64 / self.size.max(1) as f64).min(1.0) as f32
+    }
 }
 
 impl CaptureHandle {
@@ -121,7 +160,7 @@ pub fn start_live(device: &str, bpf: &str, promisc: bool) -> Result<CaptureHandl
         cap.filter(bpf, true).map_err(|e| format!("Invalid capture filter: {e}"))?;
     }
     let linktype = cap.get_datalink().0;
-    Ok(spawn(move |stop, tx| run(cap, linktype, stop, tx), device.to_string()))
+    Ok(spawn(move |stop, tx| run(cap, linktype, stop, tx), device.to_string(), None))
 }
 
 /// Read packets from a .pcap / .pcapng file.
@@ -134,10 +173,10 @@ pub fn start_file(path: &str, bpf: &str) -> Result<CaptureHandle, String> {
         cap.filter(bpf, true).map_err(|e| format!("Invalid capture filter: {e}"))?;
     }
     let linktype = cap.get_datalink().0;
-    Ok(spawn(move |stop, tx| run(cap, linktype, stop, tx), path.to_string()))
+    Ok(spawn(move |stop, tx| run(cap, linktype, stop, tx), path.to_string(), Some(FileProgress::new(path))))
 }
 
-fn spawn<F>(f: F, source: String) -> CaptureHandle
+fn spawn<F>(f: F, source: String, progress: Option<FileProgress>) -> CaptureHandle
 where
     F: FnOnce(Arc<AtomicBool>, Sender<CaptureEvent>) + Send + 'static,
 {
@@ -145,7 +184,7 @@ where
     let (tx, rx) = mpsc::channel();
     let stop2 = stop.clone();
     let thread = std::thread::Builder::new().name("capture".into()).spawn(move || f(stop2, tx)).expect("spawn capture thread");
-    CaptureHandle { stop, rx, thread: Some(thread), source }
+    CaptureHandle { stop, rx, thread: Some(thread), source, progress }
 }
 
 fn run<T: pcap::Activated + ?Sized>(mut cap: pcap::Capture<T>, linktype: i32, stop: Arc<AtomicBool>, tx: Sender<CaptureEvent>) {
