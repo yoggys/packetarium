@@ -3,6 +3,7 @@
 //! Everything here is pure (no I/O), so it can run on the capture thread and be
 //! unit-tested without libpcap.
 
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 
@@ -59,8 +60,21 @@ impl TcpInfo {
 
 pub fn tcp_flags_str(flags: u8) -> String {
     const NAMES: [&str; 8] = ["FIN", "SYN", "RST", "PSH", "ACK", "URG", "ECE", "CWR"];
-    let v: Vec<&str> = (0..8).filter(|i| flags & (1 << i) != 0).map(|i| NAMES[i]).collect();
-    v.join(", ")
+    let mut s = String::new();
+    for (i, name) in NAMES.iter().enumerate() {
+        if flags & (1 << i) != 0 {
+            if !s.is_empty() {
+                s.push_str(", ");
+            }
+            s.push_str(name);
+        }
+    }
+    s
+}
+
+thread_local! {
+    /// Set while `parse_summary` runs: layers aren't built at all.
+    static SUMMARY_ONLY: Cell<bool> = const { Cell::new(false) };
 }
 
 /// One decoded protocol layer, shown as a collapsible tree in the UI.
@@ -70,19 +84,40 @@ pub struct Layer {
     pub fields: Vec<(String, String)>,
     /// Bytes of the frame this layer's header (or payload) occupies.
     pub range: Option<Range<usize>>,
+    /// Built during `parse_summary`, so it's thrown away: skip its fields.
+    skip: bool,
 }
 
 impl Layer {
-    pub fn new(name: impl Into<String>) -> Self {
-        Layer { name: name.into(), fields: Vec::new(), range: None }
+    pub fn new(name: &str) -> Self {
+        if SUMMARY_ONLY.get() {
+            return Layer { skip: true, ..Default::default() };
+        }
+        Layer { name: name.to_string(), fields: Vec::new(), range: None, skip: false }
     }
     pub fn at(mut self, r: Range<usize>) -> Self {
         self.range = Some(r);
         self
     }
     pub fn add(&mut self, key: impl Into<String>, value: impl ToString) {
-        self.fields.push((key.into(), value.to_string()));
+        if !self.skip {
+            self.fields.push((key.into(), value.to_string()));
+        }
     }
+    /// False when the layer will be thrown away (see `field!`).
+    pub fn keeps(&self) -> bool {
+        !self.skip
+    }
+}
+
+/// Adds a field to a layer, building the key and value only when the layer is
+/// kept: `parse_summary` skips formatting the dozens of fields of every packet.
+macro_rules! field {
+    ($layer:ident, $key:expr, $value:expr $(,)?) => {
+        if $layer.keeps() {
+            $layer.add($key, $value);
+        }
+    };
 }
 
 #[derive(Clone, Debug, Default)]
@@ -123,6 +158,12 @@ pub struct ParsedPacket {
 }
 
 impl ParsedPacket {
+    fn push_layer(&mut self, layer: Layer) {
+        if !layer.skip {
+            self.layers.push(layer);
+        }
+    }
+
     pub fn payload(&self) -> &[u8] {
         self.data.get(self.payload.clone()).unwrap_or(&[])
     }
@@ -162,16 +203,48 @@ pub fn fmt_endpoint(ip: IpAddr, port: u16) -> String {
     endpoint_label("", Some(ip), Some(port))
 }
 
+/// Parse one frame for the packet list, without its decoded layers. Building
+/// every field of every packet was most of the time and memory of a big
+/// capture; `layers` decodes them for the one packet being looked at.
+pub fn parse_summary(linktype: i32, ts: f64, wire_len: u32, data: Vec<u8>) -> ParsedPacket {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SUMMARY_ONLY.set(false);
+        }
+    }
+    SUMMARY_ONLY.set(true);
+    let _reset = Reset;
+    parse(linktype, ts, wire_len, data)
+}
+
+/// The decoded layers of a packet stored by `parse_summary`, plus what the
+/// capture worked out about it (program, TCP analysis).
+pub fn layers(p: &ParsedPacket) -> Vec<Layer> {
+    let mut layers = parse(p.linktype, p.ts, p.wire_len, p.data.clone()).layers;
+    if p.process.is_some() || p.tcp_note.is_some() {
+        let mut l = Layer::new("Analysis");
+        if let Some(n) = &p.process {
+            field!(l, "Program", n.to_string());
+        }
+        if let Some(n) = p.tcp_note {
+            field!(l, "TCP", n);
+        }
+        layers.push(l);
+    }
+    layers
+}
+
 /// Parse one captured frame. `linktype` is the pcap DLT value of the capture.
 pub fn parse(linktype: i32, ts: f64, wire_len: u32, data: Vec<u8>) -> ParsedPacket {
     let mut p = ParsedPacket { ts, wire_len, linktype, payload: 0..0, ..Default::default() };
 
     let mut frame = Layer::new("Frame");
-    frame.add("Arrival time", decode::fmt_utc(ts));
-    frame.add("Wire length", format!("{wire_len} bytes"));
-    frame.add("Captured length", format!("{} bytes", data.len()));
-    frame.add("Link type", linktype_name(linktype));
-    p.layers.push(frame);
+    field!(frame, "Arrival time", decode::fmt_utc(ts));
+    field!(frame, "Wire length", format!("{wire_len} bytes"));
+    field!(frame, "Captured length", format!("{} bytes", data.len()));
+    field!(frame, "Link type", linktype_name(linktype));
+    p.push_layer(frame);
 
     if parse_link(&mut p, linktype, &data).is_none() && p.info.is_empty() {
         p.info = "Truncated or malformed packet".into();
@@ -207,7 +280,16 @@ fn be32(d: &[u8], o: usize) -> Option<u32> {
 }
 
 fn mac(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(":")
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(b.len() * 3);
+    for (i, x) in b.iter().enumerate() {
+        if i > 0 {
+            s.push(':');
+        }
+        s.push(HEX[(x >> 4) as usize] as char);
+        s.push(HEX[(x & 0x0f) as usize] as char);
+    }
+    s
 }
 
 fn parse_link(p: &mut ParsedPacket, lt: i32, d: &[u8]) -> Option<()> {
@@ -217,9 +299,9 @@ fn parse_link(p: &mut ParsedPacket, lt: i32, d: &[u8]) -> Option<()> {
             // Linux cooked capture v1: 16-byte header, protocol in the last two bytes.
             let et = be16(d, 14)?;
             let mut l = Layer::new("Linux cooked capture");
-            l.add("Packet type", be16(d, 0)?);
-            l.add("Protocol", ethertype_name(et));
-            p.layers.push(l.at(0..16));
+            field!(l, "Packet type", be16(d, 0)?);
+            field!(l, "Protocol", ethertype_name(et));
+            p.push_layer(l.at(0..16));
             p.protos.push("sll");
             network(p, et, d, 16)
         }
@@ -227,9 +309,9 @@ fn parse_link(p: &mut ParsedPacket, lt: i32, d: &[u8]) -> Option<()> {
             // SLL2: 20-byte header, protocol first.
             let et = be16(d, 0)?;
             let mut l = Layer::new("Linux cooked capture v2");
-            l.add("Protocol", ethertype_name(et));
-            l.add("Interface index", be32(d, 4)?);
-            p.layers.push(l.at(0..20));
+            field!(l, "Protocol", ethertype_name(et));
+            field!(l, "Interface index", be32(d, 4)?);
+            p.push_layer(l.at(0..20));
             p.protos.push("sll");
             network(p, et, d, 20)
         }
@@ -240,8 +322,8 @@ fn parse_link(p: &mut ParsedPacket, lt: i32, d: &[u8]) -> Option<()> {
             let be = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
             let fam = if le < 256 { le } else { be };
             let mut l = Layer::new("Loopback");
-            l.add("Address family", fam);
-            p.layers.push(l.at(0..4));
+            field!(l, "Address family", fam);
+            p.push_layer(l.at(0..4));
             match fam {
                 2 => ipv4(p, d, 4),
                 24 | 28 | 30 => ipv6(p, d, 4),
@@ -282,8 +364,8 @@ fn ethertype_name(et: u16) -> String {
 fn ethernet(p: &mut ParsedPacket, d: &[u8]) -> Option<()> {
     let h = d.get(0..14)?;
     let mut l = Layer::new("Ethernet II");
-    l.add("Destination", mac(&h[0..6]));
-    l.add("Source", mac(&h[6..12]));
+    field!(l, "Destination", mac(&h[0..6]));
+    field!(l, "Source", mac(&h[6..12]));
     p.dst = mac(&h[0..6]);
     p.src = mac(&h[6..12]);
     p.protos.push("eth");
@@ -291,15 +373,15 @@ fn ethernet(p: &mut ParsedPacket, d: &[u8]) -> Option<()> {
     let mut off = 14;
     while matches!(et, 0x8100 | 0x88a8 | 0x9100) {
         let tci = be16(d, off)?;
-        l.add("VLAN ID", tci & 0x0fff);
+        field!(l, "VLAN ID", tci & 0x0fff);
         et = be16(d, off + 2)?;
         off += 4;
         if !p.has_proto("vlan") {
             p.protos.push("vlan");
         }
     }
-    l.add("Type", ethertype_name(et));
-    p.layers.push(l.at(0..off));
+    field!(l, "Type", ethertype_name(et));
+    p.push_layer(l.at(0..off));
     network(p, et, d, off)
 }
 
@@ -346,16 +428,16 @@ fn ipv4(p: &mut ParsedPacket, d: &[u8], off: usize) -> Option<()> {
     let end = if total >= ihl { (off + total).min(d.len()) } else { d.len() };
 
     let mut l = Layer::new("Internet Protocol Version 4");
-    l.add("Source", src);
-    l.add("Destination", dst);
-    l.add("Total length", total);
-    l.add("Identification", format!("0x{id:04x}"));
-    l.add("Flags", format!("{}{}", if ff & 0x4000 != 0 { "DF " } else { "" }, if more_frags { "MF" } else { "" }).trim().to_string());
-    l.add("Fragment offset", frag_off);
-    l.add("TTL", ttl);
-    l.add("Protocol", ip_proto_name(proto));
-    l.add("Header length", format!("{ihl} bytes"));
-    p.layers.push(l.at(off..(off + ihl).min(d.len())));
+    field!(l, "Source", src);
+    field!(l, "Destination", dst);
+    field!(l, "Total length", total);
+    field!(l, "Identification", format!("0x{id:04x}"));
+    field!(l, "Flags", format!("{}{}", if ff & 0x4000 != 0 { "DF " } else { "" }, if more_frags { "MF" } else { "" }).trim().to_string());
+    field!(l, "Fragment offset", frag_off);
+    field!(l, "TTL", ttl);
+    field!(l, "Protocol", ip_proto_name(proto));
+    field!(l, "Header length", format!("{ihl} bytes"));
+    p.push_layer(l.at(off..(off + ihl).min(d.len())));
 
     p.protos.push("ip");
     p.protos.push("ipv4");
@@ -379,10 +461,10 @@ fn ipv6(p: &mut ParsedPacket, d: &[u8], off: usize) -> Option<()> {
     let end = if plen == 0 { d.len() } else { (off + 40 + plen).min(d.len()) };
 
     let mut l = Layer::new("Internet Protocol Version 6");
-    l.add("Source", src);
-    l.add("Destination", dst);
-    l.add("Payload length", plen);
-    l.add("Hop limit", hop);
+    field!(l, "Source", src);
+    field!(l, "Destination", dst);
+    field!(l, "Payload length", plen);
+    field!(l, "Hop limit", hop);
 
     let mut cur = off + 40;
     loop {
@@ -390,7 +472,7 @@ fn ipv6(p: &mut ParsedPacket, d: &[u8], off: usize) -> Option<()> {
             0 | 43 | 60 => {
                 let next = *d.get(cur)?;
                 let len = (*d.get(cur + 1)? as usize + 1) * 8;
-                l.add("Extension header", nh);
+                field!(l, "Extension header", nh);
                 nh = next;
                 cur += len;
             }
@@ -400,8 +482,8 @@ fn ipv6(p: &mut ParsedPacket, d: &[u8], off: usize) -> Option<()> {
                 nh = next;
                 cur += 8;
                 if fo != 0 {
-                    l.add("Next header", ip_proto_name(nh));
-                    p.layers.push(l.at(off..cur.min(d.len())));
+                    field!(l, "Next header", ip_proto_name(nh));
+                    p.push_layer(l.at(off..cur.min(d.len())));
                     p.protos.push("ip");
                     p.protos.push("ipv6");
                     set_ips(p, IpAddr::V6(src), IpAddr::V6(dst), nh);
@@ -419,8 +501,8 @@ fn ipv6(p: &mut ParsedPacket, d: &[u8], off: usize) -> Option<()> {
             _ => break,
         }
     }
-    l.add("Next header", ip_proto_name(nh));
-    p.layers.push(l.at(off..cur.min(d.len())));
+    field!(l, "Next header", ip_proto_name(nh));
+    p.push_layer(l.at(off..cur.min(d.len())));
     p.protos.push("ip");
     p.protos.push("ipv6");
     set_ips(p, IpAddr::V6(src), IpAddr::V6(dst), nh);
@@ -441,7 +523,8 @@ fn arp(p: &mut ParsedPacket, d: &[u8], off: usize) -> Option<()> {
     let ptype = be16(d, off + 2)?;
     let op = be16(d, off + 6)?;
     let mut l = Layer::new("Address Resolution Protocol");
-    l.add(
+    field!(
+        l,
         "Operation",
         if op == 1 {
             "request (1)".to_string()
@@ -457,10 +540,10 @@ fn arp(p: &mut ParsedPacket, d: &[u8], off: usize) -> Option<()> {
         let spa = Ipv4Addr::new(b[6], b[7], b[8], b[9]);
         let tha = mac(&b[10..16]);
         let tpa = Ipv4Addr::new(b[16], b[17], b[18], b[19]);
-        l.add("Sender MAC", &sha);
-        l.add("Sender IP", spa);
-        l.add("Target MAC", tha);
-        l.add("Target IP", tpa);
+        field!(l, "Sender MAC", &sha);
+        field!(l, "Sender IP", spa);
+        field!(l, "Target MAC", tha);
+        field!(l, "Target IP", tpa);
         p.src_ip = Some(IpAddr::V4(spa));
         p.dst_ip = Some(IpAddr::V4(tpa));
         p.info = match op {
@@ -471,7 +554,7 @@ fn arp(p: &mut ParsedPacket, d: &[u8], off: usize) -> Option<()> {
     } else {
         p.info = format!("ARP op {op}");
     }
-    p.layers.push(l.at(off..(off + 28).min(d.len())));
+    p.push_layer(l.at(off..(off + 28).min(d.len())));
     Some(())
 }
 
@@ -520,15 +603,15 @@ fn transport(p: &mut ParsedPacket, proto: u8, d: &[u8], off: usize, end: usize) 
             p.tcp = Some(info);
             p.protos.push("tcp");
             let mut l = Layer::new("Transmission Control Protocol");
-            l.add("Source port", sport);
-            l.add("Destination port", dport);
-            l.add("Sequence number", seq);
-            l.add("Acknowledgment number", ack);
-            l.add("Flags", format!("0x{flags:02x} [{}]", tcp_flags_str(flags)));
-            l.add("Window", window);
-            l.add("Header length", format!("{doff} bytes"));
-            l.add("Payload length", format!("{} bytes", end - start));
-            p.layers.push(l.at(off..start));
+            field!(l, "Source port", sport);
+            field!(l, "Destination port", dport);
+            field!(l, "Sequence number", seq);
+            field!(l, "Acknowledgment number", ack);
+            field!(l, "Flags", format!("0x{flags:02x} [{}]", tcp_flags_str(flags)));
+            field!(l, "Window", window);
+            field!(l, "Header length", format!("{doff} bytes"));
+            field!(l, "Payload length", format!("{} bytes", end - start));
+            p.push_layer(l.at(off..start));
             p.info = format!("{sport} → {dport} [{}] Seq={seq} Ack={ack} Win={window} Len={}", tcp_flags_str(flags), end - start);
         }
         IPPROTO_UDP => {
@@ -542,10 +625,10 @@ fn transport(p: &mut ParsedPacket, proto: u8, d: &[u8], off: usize, end: usize) 
             p.dst_port = Some(dport);
             p.protos.push("udp");
             let mut l = Layer::new("User Datagram Protocol");
-            l.add("Source port", sport);
-            l.add("Destination port", dport);
-            l.add("Length", ulen);
-            p.layers.push(l.at(off..(off + 8).min(end)));
+            field!(l, "Source port", sport);
+            field!(l, "Destination port", dport);
+            field!(l, "Length", ulen);
+            p.push_layer(l.at(off..(off + 8).min(end)));
             p.info = format!("{sport} → {dport} Len={}", p.payload.len());
         }
         1 | 58 => {
@@ -555,13 +638,13 @@ fn transport(p: &mut ParsedPacket, proto: u8, d: &[u8], off: usize, end: usize) 
             p.protos.push(if v6 { "icmpv6" } else { "icmp" });
             let name = icmp_name(v6, ty);
             let mut l = Layer::new(if v6 { "ICMPv6" } else { "ICMP" });
-            l.add("Type", format!("{ty} ({name})"));
-            l.add("Code", code);
+            field!(l, "Type", format!("{ty} ({name})"));
+            field!(l, "Code", code);
             let (extra, fields) = lan::icmp_details(v6, ty, code, d.get(off..end).unwrap_or(&[]));
             for (k, v) in fields {
-                l.add(k, v);
+                field!(l, k, v);
             }
-            p.layers.push(l.at(off..(off + 8).min(end)));
+            p.push_layer(l.at(off..(off + 8).min(end)));
             p.payload = (off + 8).min(end)..end;
             p.info = format!("{name}{extra} (type {ty}, code {code})");
             return Some(());
@@ -620,16 +703,16 @@ fn app_detect(p: &mut ParsedPacket, d: &[u8]) {
             });
             p.info = m.summary();
             let mut l = Layer::new("Domain Name System");
-            l.add("Transaction ID", format!("0x{:04x}", m.id));
-            l.add("Type", if m.is_response() { "response" } else { "query" });
+            field!(l, "Transaction ID", format!("0x{:04x}", m.id));
+            field!(l, "Type", if m.is_response() { "response" } else { "query" });
             for q in &m.questions {
                 let qu = if port(5353) && q.qclass & 0x8000 != 0 { " (unicast response requested)" } else { "" };
-                l.add("Question", format!("{} {}{qu}", q.name, dns::type_name(q.qtype)));
+                field!(l, "Question", format!("{} {}{qu}", q.name, dns::type_name(q.qtype)));
             }
             for a in &m.answers {
-                l.add("Answer", a.describe());
+                field!(l, "Answer", a.describe());
             }
-            p.layers.push(l.at(p.payload.clone()));
+            p.push_layer(l.at(p.payload.clone()));
             if m.is_response() {
                 for (ip, name) in m.address_names() {
                     p.learned_names.push((ip, name));
@@ -656,9 +739,9 @@ fn app_detect(p: &mut ParsedPacket, d: &[u8]) {
             p.info = found.info.clone();
             let mut l = Layer::new(found.layer);
             for (k, v) in &found.fields {
-                l.add(k.clone(), v);
+                field!(l, k.clone(), v);
             }
-            p.layers.push(l.at(p.payload.clone()));
+            p.push_layer(l.at(p.payload.clone()));
             return;
         }
     }
@@ -668,9 +751,9 @@ fn app_detect(p: &mut ParsedPacket, d: &[u8]) {
         let mut l = Layer::new("Hypertext Transfer Protocol");
         if let Some(head) = http::parse_head_lenient(pl) {
             p.info = head.first_line.clone();
-            l.add("Start line", &head.first_line);
+            field!(l, "Start line", &head.first_line);
             for (k, v) in &head.headers {
-                l.add(k.clone(), v);
+                field!(l, k.clone(), v);
                 if k.eq_ignore_ascii_case("host") && !head.first_line.starts_with("HTTP/") {
                     let host = strip_port(v);
                     if host.parse::<IpAddr>().is_err() && !host.is_empty() {
@@ -681,7 +764,7 @@ fn app_detect(p: &mut ParsedPacket, d: &[u8]) {
                 }
             }
         }
-        p.layers.push(l.at(p.payload.clone()));
+        p.push_layer(l.at(p.payload.clone()));
         return;
     }
 
@@ -691,18 +774,18 @@ fn app_detect(p: &mut ParsedPacket, d: &[u8]) {
         p.info = tls::summary(&records);
         let mut l = Layer::new("Transport Layer Security");
         for r in &records {
-            l.add(format!("Record ({})", tls::version_name(r.version)), &r.detail);
+            field!(l, format!("Record ({})", tls::version_name(r.version)), &r.detail);
             if let Some(sni) = &r.sni {
-                l.add("Server name (SNI)", sni);
+                field!(l, "Server name (SNI)", sni);
                 if let Some(ip) = p.dst_ip {
                     p.learned_names.push((ip, sni.to_ascii_lowercase()));
                 }
             }
             if !r.alpn.is_empty() {
-                l.add("ALPN", r.alpn.join(", "));
+                field!(l, "ALPN", r.alpn.join(", "));
             }
         }
-        p.layers.push(l.at(p.payload.clone()));
+        p.push_layer(l.at(p.payload.clone()));
         return;
     }
 
@@ -713,7 +796,7 @@ fn app_detect(p: &mut ParsedPacket, d: &[u8]) {
         let mut l = Layer::new("QUIC");
         if pl[0] & 0x80 == 0 {
             p.info = format!("QUIC short header, {} bytes (encrypted)", pl.len());
-            l.add("Header form", "short (1-RTT, encrypted)");
+            field!(l, "Header form", "short (1-RTT, encrypted)");
         } else {
             let pkts = quic::parse_datagram(pl, None);
             let mut kinds: Vec<&str> = pkts.iter().map(|k| k.kind).collect();
@@ -721,10 +804,10 @@ fn app_detect(p: &mut ParsedPacket, d: &[u8]) {
             let mut sni = None;
             let mut crypto = Vec::new();
             for k in &pkts {
-                l.add(format!("{} packet", k.kind), format!("{}, {} bytes", quic::version_name(k.version), k.len));
-                l.add("DCID / SCID", format!("{} / {}", crate::crypto::hex(&k.dcid), crate::crypto::hex(&k.scid)));
+                field!(l, format!("{} packet", k.kind), format!("{}, {} bytes", quic::version_name(k.version), k.len));
+                field!(l, "DCID / SCID", format!("{} / {}", crate::crypto::hex(&k.dcid), crate::crypto::hex(&k.scid)));
                 if let Some(i) = &k.decrypted {
-                    l.add("Decrypted frames", i.frames.join(", "));
+                    field!(l, "Decrypted frames", i.frames.join(", "));
                     crypto.extend(i.crypto.iter().cloned());
                 }
             }
@@ -733,7 +816,7 @@ fn app_detect(p: &mut ParsedPacket, d: &[u8]) {
                 if t == 1 {
                     if let Some(ch) = tls::parse_client_hello(body) {
                         if !ch.alpn.is_empty() {
-                            l.add("ALPN", ch.alpn.join(", "));
+                            field!(l, "ALPN", ch.alpn.join(", "));
                         }
                         sni = ch.sni;
                     }
@@ -741,14 +824,14 @@ fn app_detect(p: &mut ParsedPacket, d: &[u8]) {
             }
             p.info = format!("QUIC {}", if kinds.is_empty() { "long header".to_string() } else { kinds.join(" + ") });
             if let Some(name) = sni {
-                l.add("Server name (SNI)", &name);
+                field!(l, "Server name (SNI)", &name);
                 p.info.push_str(&format!(" (SNI {name})"));
                 if let Some(ip) = p.dst_ip {
                     p.learned_names.push((ip, name.to_ascii_lowercase()));
                 }
             }
         }
-        p.layers.push(l.at(p.payload.clone()));
+        p.push_layer(l.at(p.payload.clone()));
     }
 }
 
@@ -809,6 +892,22 @@ pub mod tests {
         assert_eq!(p.info, "GET /x HTTP/1.1");
         assert_eq!(p.learned_names, vec![("93.184.216.34".parse().unwrap(), "example.com".to_string())]);
         assert!(p.payload().starts_with(b"GET"));
+    }
+
+    #[test]
+    fn summary_matches_full_parse() {
+        let f = tcp_frame([10, 0, 0, 2], 51000, [93, 184, 216, 34], 80, 1000, 0x18, b"GET /x HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        let full = parse(1, 1.5, f.len() as u32, f.clone());
+        let mut sum = parse_summary(1, 1.5, f.len() as u32, f);
+        assert!(sum.layers.is_empty());
+        assert_eq!((&sum.info, &sum.protos, &sum.src, &sum.dst), (&full.info, &full.protos, &full.src, &full.dst));
+        assert_eq!((sum.payload.clone(), &sum.learned_names), (full.payload.clone(), &full.learned_names));
+        let names = |ls: &[Layer]| ls.iter().map(|l| (l.name.clone(), l.fields.clone(), l.range.clone())).collect::<Vec<_>>();
+        assert_eq!(names(&layers(&sum)), names(&full.layers));
+        // The summary flag is reset afterwards: full parses keep their layers.
+        assert!(!parse(1, 1.5, sum.data.len() as u32, sum.data.clone()).layers.is_empty());
+        sum.tcp_note = Some("retransmission");
+        assert_eq!(layers(&sum).last().map(|l| l.name.as_str()), Some("Analysis"));
     }
 
     #[test]
