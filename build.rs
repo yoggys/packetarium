@@ -58,6 +58,9 @@ fn main() {
         for c in candidates {
             if c.join("wpcap.lib").is_file() {
                 println!("cargo:rustc-link-search=native={}", c.display());
+                // Look again if the SDK moves or is deleted (e.g. the project folder
+                // was moved): otherwise cargo keeps linking against the old path.
+                println!("cargo:rerun-if-changed={}", c.join("wpcap.lib").display());
                 return;
             }
         }
