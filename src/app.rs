@@ -651,6 +651,9 @@ pub struct PacketariumApp {
     close_requested: bool,
     /// Frames left in which to bring the window to the front after start.
     focus_frames: u8,
+    /// Memory the app is using (status bar), how low the computer is, and when it was read.
+    app_mem: Option<(u64, bool)>,
+    app_mem_at: Option<Instant>,
     /// Last check for low system memory, and the last time it dropped packets.
     mem_checked: Instant,
     mem_trimmed: Option<Instant>,
@@ -771,6 +774,8 @@ impl PacketariumApp {
             ask_admin: true,
             close_requested: false,
             focus_frames: 3,
+            app_mem: None,
+            app_mem_at: None,
             mem_checked: Instant::now(),
             mem_trimmed: None,
             saved_settings: Settings::default(),
@@ -1210,7 +1215,12 @@ impl PacketariumApp {
         let got_packets = !events.is_empty();
         for ev in events {
             match ev {
-                CaptureEvent::Packet(p) => self.ingest(p),
+                CaptureEvent::Packet(p) => {
+                    if let Some(f) = self.capture.as_mut().and_then(|h| h.progress.as_mut()) {
+                        f.add(p.data.len());
+                    }
+                    self.ingest(p)
+                }
                 CaptureEvent::Error(e) => {
                     self.error = Some(format!("Capture error: {e}"));
                     done = true;
@@ -2289,9 +2299,21 @@ impl PacketariumApp {
                     }
                 });
             }
+            if self.app_mem_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                self.app_mem = crate::memory::app_usage().map(|m| (m, crate::memory::low()));
+                self.app_mem_at = Some(Instant::now());
+            }
             ui.horizontal(|ui| {
-                if self.capture.is_some() || self.env_job.is_some() {
-                    ui.spinner();
+                match self.capture.as_ref().and_then(|h| h.progress.as_ref()) {
+                    Some(f) => {
+                        let f = f.fraction();
+                        ui.add(egui::ProgressBar::new(f).desired_width(150.0).text(format!("Loading {:.0}%", f * 100.0)))
+                            .on_hover_text("How much of the file has been read");
+                    }
+                    None if self.capture.is_some() || self.env_job.is_some() => {
+                        ui.spinner();
+                    }
+                    None => {}
                 }
                 // Badges on the right show what stays switched on; the message on the left
                 // is the latest event and gets replaced.
@@ -2299,6 +2321,16 @@ impl PacketariumApp {
                     chip(ui, format!("{} packets", self.packets.len()), theme::TEXT);
                     chip(ui, human_bytes(self.total_bytes), theme::ACCENT2);
                     chip(ui, format!("{} hostnames", self.names.values().map(|s| s.len()).sum::<usize>()), theme::ACCENT);
+                    if let Some((used, low)) = self.app_mem {
+                        let mut tip = "Memory Packetarium is using now.".to_string();
+                        if low {
+                            tip.push_str("\n\nThe computer is low on memory: the oldest half of the packets is dropped while capturing.");
+                        } else {
+                            tip.push_str("\n\nIf the computer runs low on memory, the oldest half of the packets is dropped.");
+                        }
+                        tip.push_str(" Set a fixed limit under Options ▾ → Keep in memory.");
+                        chip(ui, format!("RAM {}", human_bytes(used)), if low { theme::WARN } else { theme::TEXT }).on_hover_text(tip);
+                    }
                     if self.elevated && cfg!(windows) {
                         chip(ui, "🛡 admin", theme::GOOD).on_hover_text("Running with Administrator rights");
                     }
