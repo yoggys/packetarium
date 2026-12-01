@@ -1,0 +1,44 @@
+# Fuzz tests for the decoders: random and broken packets, streams and message
+# bodies, looking for crashes and hangs. Needs nightly Rust and cargo-fuzz:
+#
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run packet       (or stream, formats)
+#
+# See CONTRIBUTING.md. The app itself still builds with the pinned stable Rust.
+[package]
+name = "packetarium-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+flate2 = "1"
+
+# Its own workspace, so it never becomes part of the app's build.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "packet"
+path = "fuzz_targets/packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream"
+path = "fuzz_targets/stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "formats"
+path = "fuzz_targets/formats.rs"
+test = false
+doc = false
+bench = false

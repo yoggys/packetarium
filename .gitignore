@@ -5,3 +5,8 @@ stream-*.txt
 stream-*.bin
 *.old
 /redist/
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
+/fuzz/Cargo.lock
