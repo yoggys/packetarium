@@ -15,7 +15,7 @@ pub mod packet;
 #[path = "../../src/stream.rs"]
 pub mod stream;
 
-use decode::{dns, formats, frames, http, http2, json, lan, quic, tls, websocket, x509};
+use decode::{curl, dns, formats, frames, http, http2, json, lan, quic, tls, websocket, x509};
 use inflate::{inflate, raw_inflater};
 
 /// Link types the capture can hand over.
@@ -110,11 +110,11 @@ pub fn formats(data: &[u8]) {
         }
         10 => sink((quic::parse_datagram(d, None), quic::describe_datagram(d))),
         11 => sink(quic::describe_connection(&[a], &[b])),
-        12 => sink((http::parse_stream(d, &[]), http::dechunk(d), http::parse_head_lenient(d))),
+        12 => sink((http::parse_stream(d, &[]), http::dechunk(d), http::parse_head_lenient(d), curl::commands(a, b, true, "h"))),
         13 => sink((http2::frames(d), http2::exchanges(a, b), http2::sections(a, b, inflate))),
         14 => sink((lan::dhcp(d), lan::ntp(d), lan::ssdp(d), lan::netbios_ns(d))),
         15 => sink((frames::detect(d), frames::strings(d, 4, 64))),
-        16 => sink((inflate("gzip", d), inflate("deflate", d), raw_inflater()(d))),
+        16 => sink((inflate("gzip", d), inflate("deflate", d), inflate("br", d), raw_inflater()(d))),
         17 => sink(websocket::detect(a, b)),
         18 => sink(tls::plaintext_handshake(d)),
         _ => {

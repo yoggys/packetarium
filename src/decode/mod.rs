@@ -1,5 +1,6 @@
 //! Turning bytes into something readable: hex dumps, text, and protocol decoders.
 
+pub mod curl;
 pub mod dns;
 pub mod formats;
 pub mod frames;

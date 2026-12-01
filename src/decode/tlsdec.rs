@@ -176,6 +176,30 @@ fn hellos(client: &[u8], server: &[u8]) -> Result<(Vec<u8>, Vec<u8>, u16, u16), 
     Ok((client_random, server_random, sh.cipher, sh.version))
 }
 
+/// A short label for an error from [`decrypt`], and what the user can do about it.
+pub fn explain(err: &str) -> (&'static str, &'static str) {
+    if err.starts_with("no key for this connection") {
+        (
+            "no key",
+            "Only connections opened while keys were being logged can be decrypted. Restart the browser after turning key logging on, then reload the page.",
+        )
+    } else if err.starts_with("cipher suite") {
+        ("unsupported cipher", "Only AES-GCM and ChaCha20-Poly1305 cipher suites can be decrypted.")
+    } else if err.starts_with("no Client Hello") || err.starts_with("no Server Hello") || err.starts_with("truncated") {
+        (
+            "handshake missing",
+            "The start of this connection wasn't captured (or hasn't finished), so it can't be matched to its keys. Start capturing before the connection opens.",
+        )
+    } else if err.starts_with("the key log has no") {
+        (
+            "keys incomplete",
+            "The key log has only some of this connection's secrets. It may still be being written; it's re-read every few seconds.",
+        )
+    } else {
+        ("failed", "")
+    }
+}
+
 /// Decrypt a connection given both directions' reassembled bytes.
 pub fn decrypt(client: &[u8], server: &[u8], keys: &KeyLog) -> Result<Decrypted, String> {
     let (cr, sr, cipher_id, version) = hellos(client, server)?;
@@ -350,5 +374,20 @@ mod tests {
         assert!(req.starts_with(b"GET /hello?x=1 HTTP/1.1"));
         assert!(String::from_utf8_lossy(&resp).ends_with(r#"{"hello":"world","path":"/hello?x=1"}"#));
         assert!(decrypt(&client, &server, &KeyLog::default()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod explain_tests {
+    use super::*;
+
+    #[test]
+    fn explains_decrypt_errors() {
+        let e = decrypt(b"", b"", &KeyLog::default()).expect_err("no handshake");
+        assert_eq!(explain(&e).0, "handshake missing");
+        assert_eq!(explain("no key for this connection in the key log (client random 00…)").0, "no key");
+        assert_eq!(explain("cipher suite 0x002f can't be decrypted (only AES-GCM and ChaCha20-Poly1305)").0, "unsupported cipher");
+        assert_eq!(explain("the key log has no master secret for this connection").0, "keys incomplete");
+        assert_eq!(explain("something else").0, "failed");
     }
 }
