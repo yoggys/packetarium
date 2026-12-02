@@ -395,7 +395,12 @@ pub fn connection<'a>(pieces: impl IntoIterator<Item = (bool, f64, u64, &'a [u8]
 
 /// The HTTP/3 requests of a decrypted QUIC stream copy (for "Copy as curl").
 pub fn requests(s: &Stream) -> Vec<Message> {
-    connection(pieces(s)).exchanges.into_iter().filter_map(|e| e.request).collect()
+    exchanges(s).into_iter().filter_map(|e| e.request).collect()
+}
+
+/// The HTTP/3 requests and responses of a decrypted QUIC stream copy.
+pub fn exchanges(s: &Stream) -> Vec<Exchange> {
+    connection(pieces(s)).exchanges
 }
 
 /// The pieces of a decrypted QUIC stream copy: its chunks with their QUIC stream ids.
