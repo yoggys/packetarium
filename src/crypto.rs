@@ -464,7 +464,34 @@ fn gmul(mut a: u8, mut b: u8) -> u8 {
     p
 }
 
-fn xtime(b: u8) -> u8 {
+/// Encryption T-tables: SubBytes and MixColumns for one input byte, by row
+/// (TE1..TE3 are TE0 rotated). Four lookups per column make a round.
+const TE0: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let s = SBOX[i];
+        let s2 = xtime(s);
+        t[i] = (s2 as u32) << 24 | (s as u32) << 16 | (s as u32) << 8 | (s2 ^ s) as u32;
+        i += 1;
+    }
+    t
+};
+const TE1: [u32; 256] = rotated(&TE0, 8);
+const TE2: [u32; 256] = rotated(&TE0, 16);
+const TE3: [u32; 256] = rotated(&TE0, 24);
+
+const fn rotated(t: &[u32; 256], by: u32) -> [u32; 256] {
+    let mut out = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        out[i] = t[i].rotate_right(by);
+        i += 1;
+    }
+    out
+}
+
+const fn xtime(b: u8) -> u8 {
     (b << 1) ^ if b & 0x80 != 0 { 0x1b } else { 0 }
 }
 
@@ -473,6 +500,8 @@ fn xtime(b: u8) -> u8 {
 #[derive(Clone)]
 pub struct Aes {
     round_keys: Vec<[u8; 16]>,
+    /// The same round keys as big-endian column words, for the table rounds.
+    words: Vec<[u32; 4]>,
 }
 
 impl Aes {
@@ -499,7 +528,7 @@ impl Aes {
             let prev = w[i - nk];
             w.push([prev[0] ^ t[0], prev[1] ^ t[1], prev[2] ^ t[2], prev[3] ^ t[3]]);
         }
-        let round_keys = w
+        let round_keys: Vec<[u8; 16]> = w
             .chunks(4)
             .map(|c| {
                 let mut k = [0u8; 16];
@@ -509,31 +538,42 @@ impl Aes {
                 k
             })
             .collect();
-        Some(Aes { round_keys })
+        let words = round_keys
+            .iter()
+            .map(|k| std::array::from_fn(|c| u32::from_be_bytes([k[4 * c], k[4 * c + 1], k[4 * c + 2], k[4 * c + 3]])))
+            .collect();
+        Some(Aes { round_keys, words })
     }
 
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
-        let n = self.round_keys.len() - 1;
-        xor16(block, &self.round_keys[0]);
-        for r in 1..=n {
-            // SubBytes + ShiftRows
-            let s = *block;
-            for c in 0..4 {
-                for row in 0..4 {
-                    block[4 * c + row] = SBOX[s[4 * ((c + row) % 4) + row] as usize];
-                }
-            }
-            if r != n {
-                // MixColumns
-                for c in 0..4 {
-                    let a = [block[4 * c], block[4 * c + 1], block[4 * c + 2], block[4 * c + 3]];
-                    let t = a[0] ^ a[1] ^ a[2] ^ a[3];
-                    for i in 0..4 {
-                        block[4 * c + i] = a[i] ^ t ^ xtime(a[i] ^ a[(i + 1) % 4]);
-                    }
-                }
-            }
-            xor16(block, &self.round_keys[r]);
+        let k = &self.words;
+        let n = k.len() - 1;
+        let col = |c: usize| u32::from_be_bytes([block[4 * c], block[4 * c + 1], block[4 * c + 2], block[4 * c + 3]]);
+        let (mut s0, mut s1, mut s2, mut s3) = (col(0) ^ k[0][0], col(1) ^ k[0][1], col(2) ^ k[0][2], col(3) ^ k[0][3]);
+        // Each round: row r of output column c comes from column c + r (ShiftRows);
+        // the tables do SubBytes and MixColumns.
+        let r = |a: u32, b: u32, c: u32, d: u32, key: u32| {
+            TE0[(a >> 24) as usize] ^ TE1[(b >> 16 & 0xff) as usize] ^ TE2[(c >> 8 & 0xff) as usize] ^ TE3[(d & 0xff) as usize] ^ key
+        };
+        for rk in &k[1..n] {
+            let t0 = r(s0, s1, s2, s3, rk[0]);
+            let t1 = r(s1, s2, s3, s0, rk[1]);
+            let t2 = r(s2, s3, s0, s1, rk[2]);
+            let t3 = r(s3, s0, s1, s2, rk[3]);
+            (s0, s1, s2, s3) = (t0, t1, t2, t3);
+        }
+        // Last round: SubBytes and ShiftRows only.
+        let last = |a: u32, b: u32, c: u32, d: u32, key: u32| {
+            ((SBOX[(a >> 24) as usize] as u32) << 24
+                | (SBOX[(b >> 16 & 0xff) as usize] as u32) << 16
+                | (SBOX[(c >> 8 & 0xff) as usize] as u32) << 8
+                | SBOX[(d & 0xff) as usize] as u32)
+                ^ key
+        };
+        let out =
+            [last(s0, s1, s2, s3, k[n][0]), last(s1, s2, s3, s0, k[n][1]), last(s2, s3, s0, s1, k[n][2]), last(s3, s0, s1, s2, k[n][3])];
+        for (c, w) in out.iter().enumerate() {
+            block[4 * c..4 * c + 4].copy_from_slice(&w.to_be_bytes());
         }
     }
 
@@ -601,17 +641,123 @@ fn gf_mul(x: u128, y: u128) -> u128 {
     z
 }
 
-fn ghash(h: u128, aad: &[u8], ct: &[u8]) -> u128 {
-    let mut y = 0u128;
-    for data in [aad, ct] {
-        for chunk in data.chunks(16) {
-            let mut b = [0u8; 16];
-            b[..chunk.len()].copy_from_slice(chunk);
-            y = gf_mul(y ^ u128::from_be_bytes(b), h);
+/// Multiplying by x^8 shifts 8 bits out of the low end; this is what they
+/// add back after reduction (x^128 = x^7 + x^2 + x + 1), by their value.
+const GHASH_REDUCE: [u128; 256] = {
+    let mut t = [0u128; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut v = i as u128;
+        let mut k = 0;
+        while k < 8 {
+            v = if v & 1 == 1 { (v >> 1) ^ (0xe1u128 << 120) } else { v >> 1 };
+            k += 1;
         }
+        t[i] = v;
+        i += 1;
     }
-    let lens = ((aad.len() as u128 * 8) << 64) | (ct.len() as u128 * 8);
-    gf_mul(y ^ lens, h)
+    t
+};
+
+/// GHASH for one key H with a table per byte position: y * H is the XOR of
+/// 16 lookups, one per byte of y (no shifts or reductions per block). 64 KB a key.
+#[derive(Clone)]
+struct Ghash {
+    /// `tables[k][b]` = (byte b at position k of y) * H.
+    tables: Box<[[u128; 256]; 16]>,
+}
+
+impl Ghash {
+    fn new(h: u128) -> Self {
+        let mut tables = Box::new([[0u128; 256]; 16]);
+        // Position 0 holds the first 8 coefficients; each next position is x^8 further.
+        for (b, e) in tables[0].iter_mut().enumerate() {
+            *e = gf_mul((b as u128) << 120, h);
+        }
+        for k in 1..16 {
+            for b in 0..256 {
+                let v = tables[k - 1][b];
+                tables[k][b] = (v >> 8) ^ GHASH_REDUCE[(v & 0xff) as usize];
+            }
+        }
+        Ghash { tables }
+    }
+
+    fn mul(&self, y: u128) -> u128 {
+        let bytes = y.to_be_bytes();
+        let mut z = 0u128;
+        for (table, &b) in self.tables.iter().zip(&bytes) {
+            z ^= table[b as usize];
+        }
+        z
+    }
+
+    fn hash(&self, aad: &[u8], ct: &[u8]) -> u128 {
+        let mut y = 0u128;
+        for data in [aad, ct] {
+            let (blocks, rest) = data.as_chunks::<16>();
+            for block in blocks {
+                y = self.mul(y ^ u128::from_be_bytes(*block));
+            }
+            if !rest.is_empty() {
+                let mut b = [0u8; 16];
+                b[..rest.len()].copy_from_slice(rest);
+                y = self.mul(y ^ u128::from_be_bytes(b));
+            }
+        }
+        let lens = ((aad.len() as u128 * 8) << 64) | (ct.len() as u128 * 8);
+        self.mul(y ^ lens)
+    }
+}
+
+/// An AES-GCM key with its GHASH table, built once.
+#[derive(Clone)]
+pub struct AesGcm {
+    aes: Aes,
+    ghash: Ghash,
+}
+
+impl AesGcm {
+    pub fn new(key: &[u8]) -> Option<Self> {
+        Some(Self::from_aes(Aes::new(key)?))
+    }
+
+    fn from_aes(aes: Aes) -> Self {
+        let mut h = [0u8; 16];
+        aes.encrypt_block(&mut h);
+        AesGcm { ghash: Ghash::new(u128::from_be_bytes(h)), aes }
+    }
+
+    /// Decrypt `ct || tag`; None when the tag doesn't match (wrong key).
+    pub fn open(&self, nonce: &[u8; 12], aad: &[u8], ct_tag: &[u8]) -> Option<Vec<u8>> {
+        let split = ct_tag.len().checked_sub(16)?;
+        let (ct, tag) = ct_tag.split_at(split);
+        let j0 = gcm_j0(nonce);
+        if self.tag(j0, aad, ct) != tag {
+            return None;
+        }
+        let mut out = ct.to_vec();
+        gcm_ctr(&self.aes, j0, &mut out);
+        Some(out)
+    }
+
+    /// Encrypt (tests); returns `ct || tag`.
+    #[cfg(test)]
+    pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], pt: &[u8]) -> Vec<u8> {
+        let j0 = gcm_j0(nonce);
+        let mut out = pt.to_vec();
+        gcm_ctr(&self.aes, j0, &mut out);
+        let tag = self.tag(j0, aad, &out);
+        out.extend_from_slice(&tag);
+        out
+    }
+
+    fn tag(&self, j0: [u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+        let s = self.ghash.hash(aad, ct);
+        let mut ek = j0;
+        self.aes.encrypt_block(&mut ek);
+        (s ^ u128::from_be_bytes(ek)).to_be_bytes()
+    }
 }
 
 fn gcm_ctr(aes: &Aes, j0: [u8; 16], data: &mut [u8]) {
@@ -627,15 +773,6 @@ fn gcm_ctr(aes: &Aes, j0: [u8; 16], data: &mut [u8]) {
     }
 }
 
-fn gcm_tag(aes: &Aes, j0: [u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 16] {
-    let mut hblock = [0u8; 16];
-    aes.encrypt_block(&mut hblock);
-    let s = ghash(u128::from_be_bytes(hblock), aad, ct);
-    let mut ek = j0;
-    aes.encrypt_block(&mut ek);
-    (s ^ u128::from_be_bytes(ek)).to_be_bytes()
-}
-
 fn gcm_j0(nonce: &[u8; 12]) -> [u8; 16] {
     let mut j0 = [0u8; 16];
     j0[..12].copy_from_slice(nonce);
@@ -643,28 +780,16 @@ fn gcm_j0(nonce: &[u8; 12]) -> [u8; 16] {
     j0
 }
 
-/// AES-GCM decrypt `ct || tag`; None when the tag doesn't match (wrong key).
+/// AES-GCM decrypt `ct || tag` with a one-off key (QUIC Initial packets);
+/// None when the tag doesn't match. Keys used for many records keep an [`AesGcm`].
 pub fn aes_gcm_open(aes: &Aes, nonce: &[u8; 12], aad: &[u8], ct_tag: &[u8]) -> Option<Vec<u8>> {
-    let split = ct_tag.len().checked_sub(16)?;
-    let (ct, tag) = ct_tag.split_at(split);
-    let j0 = gcm_j0(nonce);
-    if gcm_tag(aes, j0, aad, ct) != tag {
-        return None;
-    }
-    let mut out = ct.to_vec();
-    gcm_ctr(aes, j0, &mut out);
-    Some(out)
+    AesGcm::from_aes(aes.clone()).open(nonce, aad, ct_tag)
 }
 
 /// AES-GCM encrypt (tests); returns `ct || tag`.
 #[cfg(test)]
 pub fn aes_gcm_seal(aes: &Aes, nonce: &[u8; 12], aad: &[u8], pt: &[u8]) -> Vec<u8> {
-    let j0 = gcm_j0(nonce);
-    let mut out = pt.to_vec();
-    gcm_ctr(aes, j0, &mut out);
-    let tag = gcm_tag(aes, j0, aad, &out);
-    out.extend_from_slice(&tag);
-    out
+    AesGcm::from_aes(aes.clone()).seal(nonce, aad, pt)
 }
 
 fn chacha_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
@@ -854,20 +979,20 @@ pub fn chacha20_poly1305_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], pt: 
 /// One AEAD key, the shape TLS and QUIC need.
 #[derive(Clone)]
 pub enum Aead {
-    AesGcm(Aes),
+    AesGcm(Box<AesGcm>),
     ChaCha(Box<[u8; 32]>),
 }
 
 impl Aead {
     pub fn aes_gcm(key: &[u8]) -> Option<Self> {
-        Some(Aead::AesGcm(Aes::new(key)?))
+        Some(Aead::AesGcm(Box::new(AesGcm::new(key)?)))
     }
     pub fn chacha(key: &[u8]) -> Option<Self> {
         Some(Aead::ChaCha(Box::new(key.try_into().ok()?)))
     }
     pub fn open(&self, nonce: &[u8; 12], aad: &[u8], ct_tag: &[u8]) -> Option<Vec<u8>> {
         match self {
-            Aead::AesGcm(a) => aes_gcm_open(a, nonce, aad, ct_tag),
+            Aead::AesGcm(a) => a.open(nonce, aad, ct_tag),
             Aead::ChaCha(k) => chacha20_poly1305_open(k, nonce, aad, ct_tag),
         }
     }
@@ -932,6 +1057,69 @@ mod tests {
         let mut b: [u8; 16] = h("8ea2b7ca516745bfeafc49904b496089").try_into().unwrap();
         Aes::new(&h("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")).unwrap().decrypt_block(&mut b);
         assert_eq!(hex(&b), "00112233445566778899aabbccddeeff");
+    }
+
+    #[test]
+    fn ghash_table_matches_bitwise() {
+        let mut x = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..300 {
+            let (h, y) = (next(), next());
+            assert_eq!(Ghash::new(h).mul(y), gf_mul(y, h));
+        }
+        let g = Ghash::new(next());
+        assert_eq!(g.mul(0), 0);
+    }
+
+    #[test]
+    fn aes_and_gcm_match_openssl() {
+        // Cross-checked with Python's `cryptography` (OpenSSL): (key, block, AES(block)).
+        let blocks = [
+            ("465d0c478f2943c9e9ddb591823e4d35", "11e1319d50ce81f3fcdd5b98aca530de", "152fb0f9a929c65eaf134bba514c7fb0"),
+            ("a6f3d2dffa0852360c880e24840addf076c791838da89c1e", "3d7e851b031e23173b21f97b5d149d46", "efe54a383bb4988acbab9c35e44e2c02"),
+            (
+                "1d3cbf8ed384d7d7a0de8f23bb4ae472f0c87509ebaff7b0912463260d1a1462",
+                "ea2622898bce0c10b8f21de6fa00d096",
+                "3ce5f9c0961e41433c27858382da9bcc",
+            ),
+            ("3cfa387a17d784d3b3b35248b987366b", "cb6a2bcbaa8da6f4fbbc004136f8b673", "557c36780f443057aefb29da023cd89e"),
+            (
+                "131e9c4698b461db40dc8b4a28f2ab88e6e07e0b9e2bafd183cb0a426b6b7000",
+                "59bb13c06dfefb3396473d5eb7827b71",
+                "75ff955f8a4092823d69b35325e19b59",
+            ),
+        ];
+        // (key, nonce, aad, plaintext, ciphertext || tag)
+        let sealed = [
+            ("1b95df989dcf1362d02652af71dc4b7d", "929a60a3fe1fca94a5c896d9", "68405aeea6af889286aaa3ce44", "", "55c68acfd3053154b7bdc5fe277816a4"),
+            ("c98d720d0babb2fa26856f6010401b78", "a6e965088a76b160087431e2", "", "8b", "f5b79ebf1e55f38537f31e61f9dca78f54"),
+            ("c457be35f266353adc496722526ba1bd", "4f058f2e1b93ad33188000d5", "081fc31119cbe978d1f70134a9", "96f77e6a189a3b9bc42c7459245af2d85f3a63ab756e64ef11a15032914bb7", "367501559c12ba9ff41038bdc5d929d6ab834a0e6a706c797c5d346c4611499bc20e9f0fa05984845fcbb95f04679f"),
+            ("2c1b36138c296f90b1465049305291c04c81726087f89c46238d0ab3152798da", "d8030a24a7a9087467de176f", "2845239f1e", "2132bea14f178f4dee3ea318c366e6d2a77f7cca7041b88f2abd8185dacad6d4798b37afe47871480151e05850d55f40f8f9ec6dd391a48f831b5625f2219457", "2342ce654e077f9355ed9aaf88e96416f5c557e0ee0bddbae290811732c0145251bf012822f7bd5c0dcf13c1c5fba335237d93a02dde3778fe0374c48a00a2359a8d538f96262b57ca9895fcae0c345c"),
+            ("9a0e0f474e903b6a0549b2de71e52b581eee0c889b57032e42745775f6b497b9", "2d0c8257fbc1edd54d391215", "cae56a298e017c43e1f0adc88e65367d9db6b3d367", "d46c12817688df7ec4e2633af0dc0f60d626c8e1ace5c9e8d7a45dd8b21b6ce716747c31f3a5203d5a10cf0b744b9313a448e575b0da8903e63724ebeff0c34cd46c12817688df7ec4e2633af0dc0f60d626c8e1ace5c9e8d7a45dd8b21b6ce716747c31", "08210d7567ab211173c6a13db5a5307fc03528aea669119fb6b89963db8f21a5196c67414c3b1734c95c7cc1c1ac4e3e129b2e90226755ed1277c85ad7b488d8b039980b940118934baca0bb59faa1038d4f30ae02e42b04ef3434a995a2bfb87a3945651251430157dbaeb3b77369328d73203c"),
+            ("011df9ae3efdfa15473f767c9831b6ae", "7bf3fc1441299854b678d36a", "892d2b13d602791b30f0ab04e3307ff6", "a7cdfdb63d744a3143a39ddb47f729f3f13fde625b8a05e6c709dd3affc548d1136a0a70f5f7b844a55a540524216df628bd3a2ef42a51a8fbe1eb209343e965a7cdfdb63d744a3143a39ddb47f729f3f13fde625b8a05e6c709dd3affc548d1136a0a70f5f7b844a55a540524216df628bd3a2ef42a51a8fbe1eb209343e965a7cdfdb63d744a3143a39ddb47f729f3f13fde625b8a05e6c709dd3affc548d1136a0a70f5f7b844a55a540524216df628bd3a2ef42a51a8fbe1eb209343e965a7cdfdb63d744a3143a39ddb47f729f3f13fde625b8a05e6c709dd3affc548d1136a0a70f5f7b844a55a540524216df628bd3a2ef42a51a8fbe1eb209343e965a7", "8dcb17b619d5c62d3071f4b66625e4d0e2d88bf8dad4898888ca4758f63b4c8e1823690adc6a9859bb4e9e8815c9135ff8ed9cf41cd380e09229172e29fecdb5ae5f7a0a89dc2ef666d56e4f6ed6c5535e270f6ca8ddee64c18b59dcb5ad0c1a96d1fbbf980445070fe38e196491450b62bddb1a3c295bda57ca7a89ab257ab33f0106129875fd55cf9fce537f7af2cdf4cc2e9ca77e9aaa222af0f03465f6c86120e4bb42fe4d987e7f13a5fe38aedafd8073458ea6a8c8b838d4c6378e10d8635cd7e69b302f1c3c07ff2e5d57b55b4924f16bc6578727678aba0761a96d52e966609230c657e830a0507b94d366e520e8153d29bfc269be11de9ee1700e6cda065526ddea993043413dbfcae51640f6"),
+        ];
+        for (k, b, c) in blocks {
+            let mut block: [u8; 16] = h(b).try_into().unwrap();
+            let aes = Aes::new(&h(k)).unwrap();
+            aes.encrypt_block(&mut block);
+            assert_eq!(hex(&block), c);
+            aes.decrypt_block(&mut block);
+            assert_eq!(hex(&block), b);
+        }
+        for (k, n, a, pt, ct) in sealed {
+            let key = AesGcm::new(&h(k)).unwrap();
+            let nonce: [u8; 12] = h(n).try_into().unwrap();
+            assert_eq!(hex(&key.seal(&nonce, &h(a), &h(pt))), ct);
+            assert_eq!(hex(&key.open(&nonce, &h(a), &h(ct)).unwrap()), pt);
+            let mut bad = h(ct);
+            bad[0] ^= 1;
+            assert!(key.open(&nonce, &h(a), &bad).is_none());
+        }
     }
 
     #[test]

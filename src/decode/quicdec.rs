@@ -25,7 +25,8 @@ pub struct Piece {
     pub data: Vec<u8>,
 }
 
-/// The result of decrypting one QUIC connection.
+/// The result of decrypting one QUIC connection. (tests check [`Session`] against it).
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct Decrypted {
     pub version: u32,
@@ -44,24 +45,29 @@ pub struct Decrypted {
     pub problem: Option<String>,
 }
 
+#[cfg(test)]
 impl Decrypted {
     pub fn summary(&self) -> String {
-        let cipher = match self.cipher {
-            0x1301 => "AES-128-GCM",
-            0x1302 => "AES-256-GCM",
-            _ => "ChaCha20-Poly1305",
-        };
-        let mut s = format!("{}, {cipher}", quic::version_name(self.version));
-        if let Some(a) = &self.alpn {
-            s.push_str(&format!(", ALPN {a}"));
-        }
         let total: usize = self.pieces.iter().map(|p| p.data.len()).sum();
-        s.push_str(&format!(", {} packets, {} of stream data decrypted", self.packets, super::human_bytes(total as u64)));
-        if self.early > 0 {
-            s.push_str(&format!("\n{} 0-RTT packets can't be decrypted (their key isn't logged)", self.early));
-        }
-        s
+        summary(self.version, self.cipher, self.alpn.as_deref(), self.packets, total, self.early)
     }
+}
+
+fn summary(version: u32, cipher: u16, alpn: Option<&str>, packets: usize, total: usize, early: usize) -> String {
+    let cipher = match cipher {
+        0x1301 => "AES-128-GCM",
+        0x1302 => "AES-256-GCM",
+        _ => "ChaCha20-Poly1305",
+    };
+    let mut s = format!("{}, {cipher}", quic::version_name(version));
+    if let Some(a) = alpn {
+        s.push_str(&format!(", ALPN {a}"));
+    }
+    s.push_str(&format!(", {packets} packets, {} of stream data decrypted", super::human_bytes(total as u64)));
+    if early > 0 {
+        s.push_str(&format!("\n{early} 0-RTT packets can't be decrypted (their key isn't logged)"));
+    }
+    s
 }
 
 /// Header protection key.
@@ -419,75 +425,165 @@ fn selected_alpn(server_hs: &[u8]) -> Option<String> {
     None
 }
 
-/// Decrypt a QUIC connection from its UDP datagrams in capture order:
-/// (sent by the client, timestamp, bytes).
-pub fn decrypt(datagrams: &[(bool, f64, &[u8])], keys: &KeyLog) -> Result<Decrypted, String> {
-    // Initial packets: keyed by the Destination Connection ID of the client's
-    // first Initial (or, after a Retry, of its next one).
-    let mut odcids: Vec<Vec<u8>> = Vec::new();
-    let mut client_cid: Option<Vec<u8>> = None;
-    for &(_, _, d) in datagrams.iter().filter(|d| d.0).take(20) {
-        for p in quic::parse_datagram(d, None).into_iter().filter(|p| p.kind == "Initial") {
-            client_cid.get_or_insert(p.scid);
-            if !odcids.contains(&p.dcid) {
-                odcids.push(p.dcid);
+/// How many datagrams at the start of a connection are searched for its Initial packets.
+const INITIAL_DATAGRAMS: usize = 200;
+
+/// Decryption of one QUIC connection that keeps its keys, packet numbers and
+/// stream reassembly, so datagrams that arrive later (during a live capture)
+/// are decrypted without starting over.
+pub struct Session {
+    pub version: u32,
+    pub cipher: u16,
+    suite: Suite,
+    /// Destination Connection IDs that key the Initial packets.
+    odcids: Vec<Vec<u8>>,
+    client_cid: Vec<u8>,
+    server_cid: Vec<u8>,
+    offered_alpn: Option<String>,
+    initial_crypto: [Vec<(u64, Vec<u8>)>; 2],
+    handshake_crypto: [Vec<(u64, Vec<u8>)>; 2],
+    handshake_keys: [Option<(Hp, Protection)>; 2],
+    one_rtt: [Option<OneRtt>; 2],
+    /// Largest packet number seen, per [Handshake, 1-RTT] and direction.
+    largest: [[Option<u64>; 2]; 2],
+    streams: HashMap<(u64, bool), Reassembly>,
+    /// Datagrams searched for Initial packets when the session was made.
+    scanned: usize,
+    /// Datagrams read so far.
+    next: usize,
+    /// Decrypted Handshake and 1-RTT packets.
+    pub packets: usize,
+    /// 0-RTT packets, which can't be decrypted.
+    pub early: usize,
+    failed: usize,
+    no_keys: usize,
+    /// Stream data bytes decrypted so far.
+    pub total: usize,
+}
+
+/// What the Initial packets of one datagram add: the version, the server's
+/// connection ID and the CRYPTO data, per direction.
+fn scan_initial(
+    odcids: &[Vec<u8>],
+    from_client: bool,
+    d: &[u8],
+    version: &mut u32,
+    server_cid: &mut Option<Vec<u8>>,
+    crypto: &mut [Vec<(u64, Vec<u8>)>; 2],
+) {
+    if d.first().is_none_or(|b| b & 0x80 == 0) {
+        return;
+    }
+    for (i, odcid) in odcids.iter().enumerate() {
+        for p in quic::parse_datagram(d, Some(odcid)) {
+            if i == 0 && *version == 0 {
+                *version = p.version;
+            }
+            if !from_client && server_cid.is_none() && p.version != 0 {
+                *server_cid = Some(p.scid.clone());
+            }
+            if let Some(init) = p.decrypted {
+                crypto[usize::from(init.from_server)].extend(init.crypto);
             }
         }
     }
-    let mut version = 0;
-    let mut server_cid: Option<Vec<u8>> = None;
-    let mut initial_crypto: [Vec<(u64, Vec<u8>)>; 2] = Default::default();
-    for &(from_client, _, d) in datagrams.iter().take(200) {
-        if d.first().is_none_or(|b| b & 0x80 == 0) {
-            continue;
-        }
-        for (i, odcid) in odcids.iter().enumerate() {
-            for p in quic::parse_datagram(d, Some(odcid)) {
-                if i == 0 && version == 0 {
-                    version = p.version;
-                }
-                if !from_client && server_cid.is_none() && p.version != 0 {
-                    server_cid = Some(p.scid.clone());
-                }
-                if let Some(init) = p.decrypted {
-                    initial_crypto[usize::from(init.from_server)].extend(init.crypto);
+}
+
+impl Session {
+    /// Find the connection's keys from the Initial packets in `datagrams`, the
+    /// start of the connection in capture order: (sent by the client,
+    /// timestamp, bytes). [`Session::update`] then reads every datagram from the first.
+    pub fn new(datagrams: &[(bool, f64, &[u8])], keys: &KeyLog) -> Result<Session, String> {
+        // Initial packets: keyed by the Destination Connection ID of the client's
+        // first Initial (or, after a Retry, of its next one).
+        let mut odcids: Vec<Vec<u8>> = Vec::new();
+        let mut client_cid: Option<Vec<u8>> = None;
+        for &(_, _, d) in datagrams.iter().filter(|d| d.0).take(20) {
+            for p in quic::parse_datagram(d, None).into_iter().filter(|p| p.kind == "Initial") {
+                client_cid.get_or_insert(p.scid);
+                if !odcids.contains(&p.dcid) {
+                    odcids.push(p.dcid);
                 }
             }
         }
+        let mut version = 0;
+        let mut server_cid: Option<Vec<u8>> = None;
+        let mut initial_crypto: [Vec<(u64, Vec<u8>)>; 2] = Default::default();
+        for &(from_client, _, d) in datagrams.iter().take(INITIAL_DATAGRAMS) {
+            scan_initial(&odcids, from_client, d, &mut version, &mut server_cid, &mut initial_crypto);
+        }
+        let client_initial = quic::assemble(&initial_crypto[0]);
+        let server_initial = quic::assemble(&initial_crypto[1]);
+        let ch = tls::handshake_messages(&client_initial)
+            .into_iter()
+            .find(|m| m.0 == 1)
+            .ok_or("no Client Hello at the start of the connection")?;
+        let client_random = ch.1.get(2..34).ok_or("truncated Client Hello")?.to_vec();
+        let sh = tls::handshake_messages(&server_initial).into_iter().find(|m| m.0 == 2).ok_or("no Server Hello")?;
+        let cipher = tls::parse_server_hello(sh.1).ok_or("unreadable Server Hello")?.cipher;
+        let offered_alpn = tls::parse_client_hello(ch.1).and_then(|c| c.alpn.into_iter().next());
+        let secrets = keys
+            .get(&client_random)
+            .ok_or_else(|| format!("no key for this connection in the key log (client random {}…)", &hex(&client_random)[..16]))?;
+        let (aes, hash) = match cipher {
+            0x1301 => (Some(16), Hash::Sha256),
+            0x1302 => (Some(32), Hash::Sha384),
+            0x1303 => (None, Hash::Sha256),
+            c => return Err(format!("cipher suite 0x{c:04x} can't be decrypted (only AES-GCM and ChaCha20-Poly1305)")),
+        };
+        let suite = Suite { aes, hash, v2: version == quic::V2 };
+        let (Some(client_cid), Some(server_cid)) = (client_cid, server_cid) else {
+            return Err("no Server Hello".into());
+        };
+        let handshake_keys =
+            [&secrets.client_hs, &secrets.server_hs].map(|s| s.as_ref().and_then(|s| Some((suite.hp(s)?, suite.protection(s)?))));
+        let one_rtt = [&secrets.client_app, &secrets.server_app].map(|s| s.as_ref().and_then(|s| OneRtt::new(&suite, s)));
+        Ok(Session {
+            version,
+            cipher,
+            suite,
+            odcids,
+            client_cid,
+            server_cid,
+            offered_alpn,
+            initial_crypto,
+            handshake_crypto: Default::default(),
+            handshake_keys,
+            one_rtt,
+            largest: [[None; 2]; 2],
+            streams: HashMap::new(),
+            scanned: datagrams.len().min(INITIAL_DATAGRAMS),
+            next: 0,
+            packets: 0,
+            early: 0,
+            failed: 0,
+            no_keys: 0,
+            total: 0,
+        })
     }
-    let client_initial = quic::assemble(&initial_crypto[0]);
-    let server_initial = quic::assemble(&initial_crypto[1]);
-    let ch =
-        tls::handshake_messages(&client_initial).into_iter().find(|m| m.0 == 1).ok_or("no Client Hello at the start of the connection")?;
-    let client_random = ch.1.get(2..34).ok_or("truncated Client Hello")?.to_vec();
-    let sh = tls::handshake_messages(&server_initial).into_iter().find(|m| m.0 == 2).ok_or("no Server Hello")?;
-    let cipher = tls::parse_server_hello(sh.1).ok_or("unreadable Server Hello")?.cipher;
-    let offered_alpn = tls::parse_client_hello(ch.1).and_then(|c| c.alpn.into_iter().next());
-    let secrets = keys
-        .get(&client_random)
-        .ok_or_else(|| format!("no key for this connection in the key log (client random {}…)", &hex(&client_random)[..16]))?;
-    let (aes, hash) = match cipher {
-        0x1301 => (Some(16), Hash::Sha256),
-        0x1302 => (Some(32), Hash::Sha384),
-        0x1303 => (None, Hash::Sha256),
-        c => return Err(format!("cipher suite 0x{c:04x} can't be decrypted (only AES-GCM and ChaCha20-Poly1305)")),
-    };
-    let suite = Suite { aes, hash, v2: version == quic::V2 };
-    let (Some(client_cid), Some(server_cid)) = (client_cid, server_cid) else {
-        return Err("no Server Hello".into());
-    };
 
-    let handshake_keys =
-        [&secrets.client_hs, &secrets.server_hs].map(|s| s.as_ref().and_then(|s| Some((suite.hp(s)?, suite.protection(s)?))));
-    let mut one_rtt = [&secrets.client_app, &secrets.server_app].map(|s| s.as_ref().and_then(|s| OneRtt::new(&suite, s)));
-    // Largest packet number seen, per [Handshake, 1-RTT] and direction.
-    let mut largest: [[Option<u64>; 2]; 2] = [[None; 2]; 2];
-    let mut handshake_crypto: [Vec<(u64, Vec<u8>)>; 2] = Default::default();
-    let mut streams: HashMap<(u64, bool), Reassembly> = HashMap::new();
-    let mut out = Decrypted { version, cipher, ..Default::default() };
-    let (mut failed, mut no_keys) = (0usize, 0usize);
+    /// How many datagrams have been read; the next [`Session::update`] continues from there.
+    pub fn next(&self) -> usize {
+        self.next
+    }
 
-    for &(from_client, ts, d) in datagrams {
+    /// Decrypt `datagrams`, which continue the connection from [`Session::next`].
+    /// Returns the stream data that became contiguous, in arrival order;
+    /// consecutive data of one stream and direction is joined into one piece.
+    pub fn update(&mut self, datagrams: &[(bool, f64, &[u8])]) -> Vec<Piece> {
+        let mut out: Vec<Piece> = Vec::new();
+        for &(from_client, ts, d) in datagrams {
+            if (self.scanned..INITIAL_DATAGRAMS).contains(&self.next) {
+                let mut server_cid = Some(Vec::new());
+                scan_initial(&self.odcids, from_client, d, &mut self.version, &mut server_cid, &mut self.initial_crypto);
+            }
+            self.next += 1;
+            self.datagram(from_client, ts, d, &mut out);
+        }
+        out
+    }
+
+    fn datagram(&mut self, from_client: bool, ts: f64, d: &[u8], out: &mut Vec<Piece>) {
         let dir = usize::from(!from_client);
         let mut rest = d;
         while let Some(&first) = rest.first() {
@@ -497,19 +593,20 @@ pub fn decrypt(datagrams: &[(bool, f64, &[u8])], keys: &KeyLog) -> Result<Decryp
                 rest = &rest[h.end..];
                 match h.kind {
                     "Handshake" => {
-                        let Some((hp, keys)) = &handshake_keys[dir] else {
-                            no_keys += 1;
+                        let Some((hp, keys)) = &self.handshake_keys[dir] else {
+                            self.no_keys += 1;
                             continue;
                         };
+                        let largest = &mut self.largest[0][dir];
                         unprotect(pkt, h.pn_offset, true, hp).and_then(|hd| {
-                            let pn = decode_pn(largest[0][dir], hd.truncated_pn, hd.pn_len);
+                            let pn = decode_pn(*largest, hd.truncated_pn, hd.pn_len);
                             let plain = open(keys, &hd, pn, &pkt[h.pn_offset + hd.pn_len..])?;
-                            largest[0][dir] = Some(largest[0][dir].map_or(pn, |l| l.max(pn)));
+                            *largest = Some(largest.map_or(pn, |l| l.max(pn)));
                             Some(plain)
                         })
                     }
                     "0-RTT" => {
-                        out.early += 1;
+                        self.early += 1;
                         continue;
                     }
                     "Initial" => continue,
@@ -523,35 +620,37 @@ pub fn decrypt(datagrams: &[(bool, f64, &[u8])], keys: &KeyLog) -> Result<Decryp
                 if first & 0x40 == 0 {
                     break;
                 }
-                let Some(keys) = one_rtt[dir].as_mut() else {
-                    no_keys += 1;
+                let Some(keys) = self.one_rtt[dir].as_mut() else {
+                    self.no_keys += 1;
                     break;
                 };
-                let pn_offset = 1 + if from_client { server_cid.len() } else { client_cid.len() };
+                let pn_offset = 1 + if from_client { self.server_cid.len() } else { self.client_cid.len() };
+                let (suite, largest) = (&self.suite, &mut self.largest[1][dir]);
                 unprotect(pkt, pn_offset, false, &keys.hp).and_then(|hd| {
-                    let pn = decode_pn(largest[1][dir], hd.truncated_pn, hd.pn_len);
+                    let pn = decode_pn(*largest, hd.truncated_pn, hd.pn_len);
                     let phase = hd.bytes[0] & 0x04 != 0;
-                    let plain = keys.open(&suite, phase, &hd, pn, &pkt[pn_offset + hd.pn_len..])?;
-                    largest[1][dir] = Some(largest[1][dir].map_or(pn, |l| l.max(pn)));
+                    let plain = keys.open(suite, phase, &hd, pn, &pkt[pn_offset + hd.pn_len..])?;
+                    *largest = Some(largest.map_or(pn, |l| l.max(pn)));
                     Some(plain)
                 })
             };
             let Some(plain) = payload else {
-                failed += 1;
+                self.failed += 1;
                 continue;
             };
-            out.packets += 1;
+            self.packets += 1;
             for f in frames(&plain) {
                 match f {
-                    Frame::Crypto(offset, data) => handshake_crypto[dir].push((offset, data.to_vec())),
+                    Frame::Crypto(offset, data) => self.handshake_crypto[dir].push((offset, data.to_vec())),
                     Frame::Stream { id, offset, data } => {
-                        let now = streams.entry((id, from_client)).or_default().add(offset, data);
+                        let now = self.streams.entry((id, from_client)).or_default().add(offset, data);
                         if now.is_empty() {
                             continue;
                         }
-                        match out.pieces.last_mut() {
+                        self.total += now.len();
+                        match out.last_mut() {
                             Some(last) if last.stream == id && last.from_client == from_client => last.data.extend_from_slice(&now),
-                            _ => out.pieces.push(Piece { from_client, ts, stream: id, data: now }),
+                            _ => out.push(Piece { from_client, ts, stream: id, data: now }),
                         }
                     }
                 }
@@ -559,27 +658,95 @@ pub fn decrypt(datagrams: &[(bool, f64, &[u8])], keys: &KeyLog) -> Result<Decryp
         }
     }
 
-    for (d, initial) in [client_initial, server_initial].into_iter().enumerate() {
-        out.handshake[d] = initial;
-        out.handshake[d].extend(quic::assemble(&handshake_crypto[d]));
+    /// The decrypted TLS handshake per direction (client, server): Initial, then Handshake packets.
+    pub fn handshake(&self) -> [Vec<u8>; 2] {
+        [0, 1].map(|d| {
+            let mut h = quic::assemble(&self.initial_crypto[d]);
+            h.extend(quic::assemble(&self.handshake_crypto[d]));
+            h
+        })
     }
-    out.alpn = selected_alpn(&out.handshake[1]).or(offered_alpn);
-    let packets = |n: usize| format!("{n} packet{}", if n == 1 { "" } else { "s" });
-    if out.packets == 0 && failed > 0 {
-        return Err(format!("{} didn't decrypt with the logged keys", packets(failed)));
+
+    /// The application protocol (ALPN) the server picked, or else the client's first offer.
+    pub fn alpn(&self, server_handshake: &[u8]) -> Option<String> {
+        selected_alpn(server_handshake).or_else(|| self.offered_alpn.clone())
     }
-    if failed > 0 {
-        out.problem = Some(format!("{} didn't decrypt", packets(failed)));
-    } else if no_keys > 0 {
-        out.problem = Some("the key log has only some of this connection's secrets".into());
+
+    /// Why nothing could be decrypted, or else what went wrong with some packets.
+    pub fn status(&self) -> Result<Option<String>, String> {
+        let packets = |n: usize| format!("{n} packet{}", if n == 1 { "" } else { "s" });
+        if self.packets == 0 && self.failed > 0 {
+            return Err(format!("{} didn't decrypt with the logged keys", packets(self.failed)));
+        }
+        Ok(if self.failed > 0 {
+            Some(format!("{} didn't decrypt", packets(self.failed)))
+        } else if self.no_keys > 0 {
+            Some("the key log has only some of this connection's secrets".into())
+        } else {
+            None
+        })
     }
-    Ok(out)
+
+    pub fn summary(&self, alpn: Option<&str>) -> String {
+        summary(self.version, self.cipher, alpn, self.packets, self.total, self.early)
+    }
+}
+
+/// Decrypt a QUIC connection from its UDP datagrams in capture order:
+/// (sent by the client, timestamp, bytes).
+#[cfg(test)]
+pub fn decrypt(datagrams: &[(bool, f64, &[u8])], keys: &KeyLog) -> Result<Decrypted, String> {
+    let mut session = Session::new(datagrams, keys)?;
+    let pieces = session.update(datagrams);
+    let handshake = session.handshake();
+    let problem = session.status()?;
+    Ok(Decrypted {
+        version: session.version,
+        cipher: session.cipher,
+        alpn: session.alpn(&handshake[1]),
+        pieces,
+        handshake,
+        packets: session.packets,
+        early: session.early,
+        problem,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::crypto::unhex;
+
+    /// Decrypting the datagrams as they arrive, one at a time and starting the
+    /// session as soon as the handshake allows, gives what decrypting all of
+    /// them at once does.
+    fn check_incremental(dg: &[(bool, f64, &[u8])], keys: &KeyLog) {
+        let full = decrypt(dg, keys).unwrap();
+        let mut session: Option<Session> = None;
+        let mut pieces: Vec<Piece> = Vec::new();
+        for n in 1..=dg.len() {
+            if session.is_none() {
+                session = Session::new(&dg[..n], keys).ok();
+            }
+            let Some(s) = session.as_mut() else { continue };
+            let start = s.next();
+            for p in s.update(&dg[start..n]) {
+                match pieces.last_mut() {
+                    Some(l) if l.stream == p.stream && l.from_client == p.from_client => l.data.extend(p.data),
+                    _ => pieces.push(p),
+                }
+            }
+        }
+        let s = session.unwrap();
+        let flat = |v: &[Piece]| v.iter().map(|p| (p.from_client, p.ts, p.stream, p.data.clone())).collect::<Vec<_>>();
+        assert_eq!(flat(&pieces), flat(&full.pieces));
+        let handshake = s.handshake();
+        assert_eq!(handshake, full.handshake);
+        assert_eq!(s.alpn(&handshake[1]), full.alpn);
+        assert_eq!(s.status(), Ok(full.problem.clone()));
+        assert_eq!((s.packets, s.early), (full.packets, full.early));
+        assert_eq!(s.summary(full.alpn.as_deref()), full.summary());
+    }
 
     #[test]
     fn rfc9000_packet_number_decoding() {
@@ -711,6 +878,7 @@ mod tests {
         assert_eq!((resp.body.as_slice(), resp.complete), (&br#"{"ok":true,"via":"h3"}"#[..], true));
         // The request became whole when its first half arrived (the second datagram of the pair).
         assert_eq!(e.ts, [0.022, 0.05]);
+        check_incremental(&dg, &keys);
 
         assert!(decrypt(&dg, &KeyLog::default()).unwrap_err().starts_with("no key for this connection"));
         // A damaged packet is reported, and the data after it waits for the gap.
@@ -721,6 +889,7 @@ mod tests {
         let d = decrypt(&dg, &keys).unwrap();
         assert_eq!(d.problem.as_deref(), Some("1 packet didn't decrypt"));
         assert!(d.pieces.iter().all(|p| p.from_client || p.stream != 0));
+        check_incremental(&dg, &keys);
     }
 
     #[test]

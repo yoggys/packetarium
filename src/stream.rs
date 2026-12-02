@@ -244,6 +244,8 @@ pub struct Stream {
     pub process: Option<std::sync::Arc<str>>,
     /// In a decrypted QUIC copy, the QUIC stream id of each chunk; empty otherwise.
     pub quic_ids: Vec<u64>,
+    /// Bumped whenever older data is cut from the start of the chunks.
+    pub trimmed: u64,
     dirs: [DirState; 2],
 }
 
@@ -280,14 +282,78 @@ impl Stream {
         }
     }
 
-    /// A copy of this stream whose data is replaced by decrypted pieces:
-    /// (from client, offset in that direction's original data, bytes).
-    /// Timestamps come from the original chunks; `salt` changes the version so
-    /// cached views rebuild.
-    pub fn decrypted_copy(&self, pieces: &[(bool, usize, Vec<u8>)], salt: u64) -> Stream {
+    /// An empty copy of this stream to hold its decrypted data, added with
+    /// [`Stream::append_decrypted`] or [`Stream::append_quic`]. `salt` sets its
+    /// version apart from the stream's and from other copies, so cached views rebuild.
+    pub fn decrypted_base(&self, salt: u64) -> Stream {
+        let mut out = Stream {
+            proto: self.proto,
+            client: self.client,
+            server: self.server,
+            first_ts: self.first_ts,
+            last_ts: self.last_ts,
+            packets: Vec::new(),
+            bytes_client: 0,
+            bytes_server: 0,
+            wire_bytes: 0,
+            chunks: Vec::new(),
+            app: None,
+            closed: false,
+            version: self.version.wrapping_add(salt.wrapping_mul(1 << 40)),
+            health: TcpHealth::default(),
+            process: None,
+            quic_ids: Vec::new(),
+            trimmed: 0,
+            dirs: [DirState::default(), DirState::default()],
+        };
+        out.sync_from(self);
+        out
+    }
+
+    /// Bring a decrypted copy's packets, times and connection state up to date with the original.
+    pub fn sync_from(&mut self, src: &Stream) {
+        self.first_ts = src.first_ts;
+        self.last_ts = src.last_ts;
+        self.packets.clone_from(&src.packets);
+        self.wire_bytes = src.wire_bytes;
+        self.closed = src.closed;
+        self.health.clone_from(&src.health);
+        self.process.clone_from(&src.process);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Up to `max` bytes of one direction's data, from `from` (an offset in
+    /// that direction's data, all its chunks joined).
+    pub fn side_bytes(&self, from_client: bool, from: usize, max: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        for c in self.chunks.iter().filter(|c| c.from_client == from_client) {
+            let end = off + c.data.len();
+            if end > from {
+                let want = max - out.len();
+                let start = from.saturating_sub(off);
+                let take = (c.data.len() - start).min(want);
+                out.extend_from_slice(&c.data[start..start + take]);
+                if out.len() == max {
+                    break;
+                }
+            }
+            off = end;
+        }
+        out
+    }
+
+    /// Add decrypted TLS records to a copy made by [`Stream::decrypted_base`]:
+    /// (from client, offset of the record in that direction's data in `src`,
+    /// bytes). Each takes the time of the original chunk it starts in, and they
+    /// are added in time order after what the copy already holds.
+    pub fn append_decrypted(&mut self, src: &Stream, pieces: Vec<(bool, usize, Vec<u8>)>) {
+        if pieces.is_empty() {
+            return;
+        }
         let mut starts: [Vec<(usize, f64)>; 2] = [Vec::new(), Vec::new()];
         let mut off = [0usize; 2];
-        for c in &self.chunks {
+        for c in &src.chunks {
             let d = usize::from(!c.from_client);
             starts[d].push((off[d], c.ts));
             off[d] += c.data.len();
@@ -295,57 +361,43 @@ impl Stream {
         let ts_at = |d: usize, o: usize| {
             let v = &starts[d];
             let i = v.partition_point(|(s, _)| *s <= o);
-            v.get(i.saturating_sub(1)).map_or(self.first_ts, |x| x.1)
+            v.get(i.saturating_sub(1)).map_or(src.first_ts, |x| x.1)
         };
-        let mut items: Vec<(f64, bool, &Vec<u8>)> = pieces.iter().map(|(fc, o, d)| (ts_at(usize::from(!*fc), *o), *fc, d)).collect();
+        let mut items: Vec<(f64, bool, Vec<u8>)> = pieces.into_iter().map(|(fc, o, d)| (ts_at(usize::from(!fc), o), fc, d)).collect();
         items.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let mut out = Stream {
-            proto: self.proto,
-            client: self.client,
-            server: self.server,
-            first_ts: self.first_ts,
-            last_ts: self.last_ts,
-            packets: self.packets.clone(),
-            bytes_client: 0,
-            bytes_server: 0,
-            wire_bytes: self.wire_bytes,
-            chunks: Vec::new(),
-            app: None,
-            closed: self.closed,
-            version: self.version.wrapping_add(salt.wrapping_mul(1 << 40)),
-            health: self.health.clone(),
-            process: self.process.clone(),
-            quic_ids: Vec::new(),
-            dirs: [DirState::default(), DirState::default()],
-        };
-        let version = out.version;
         for (ts, from_client, data) in items {
-            out.push_data(from_client, vec![(ts, 0, data.clone(), 0)], true);
+            self.push_data(from_client, vec![(ts, 0, data, 0)], true);
         }
-        out.version = version;
-        let client: Vec<u8> = out.chunks.iter().filter(|c| c.from_client).take(1).flat_map(|c| c.data.iter().take(64).copied()).collect();
-        out.app = Some(if client.starts_with(b"PRI * HTTP/2") {
+        let client: Vec<u8> = self.chunks.iter().filter(|c| c.from_client).take(1).flat_map(|c| c.data.iter().take(64).copied()).collect();
+        self.app = Some(if client.starts_with(b"PRI * HTTP/2") {
             "http2"
         } else if crate::decode::http::looks_like_http(&client) {
             "http"
         } else {
             "tls"
         });
-        out
     }
 
-    /// A copy holding a decrypted QUIC connection: one chunk per piece of
-    /// stream data, its QUIC stream id in `quic_ids`. `h3` marks HTTP/3.
-    pub fn quic_copy(&self, pieces: &[crate::decode::quicdec::Piece], h3: bool, salt: u64) -> Stream {
-        let mut out = self.decrypted_copy(&[], salt);
-        let version = out.version;
-        for p in pieces.iter().filter(|p| !p.data.is_empty()) {
-            out.push_data(p.from_client, vec![(p.ts, 0, p.data.clone(), 0)], false);
-            out.quic_ids.push(p.stream);
+    /// Add decrypted QUIC stream data to a copy made by [`Stream::decrypted_base`]:
+    /// one chunk per piece, its QUIC stream id in `quic_ids`. A piece that
+    /// continues the last chunk's stream and direction is joined to it. `h3` marks HTTP/3.
+    pub fn append_quic(&mut self, pieces: Vec<crate::decode::quicdec::Piece>, h3: bool) {
+        for p in pieces.into_iter().filter(|p| !p.data.is_empty()) {
+            let same = self.quic_ids.last() == Some(&p.stream);
+            if let Some(last) = self.chunks.last_mut().filter(|c| same && c.from_client == p.from_client) {
+                if p.from_client {
+                    self.bytes_client += p.data.len() as u64;
+                } else {
+                    self.bytes_server += p.data.len() as u64;
+                }
+                last.data.extend_from_slice(&p.data);
+                self.version = self.version.wrapping_add(1);
+                continue;
+            }
+            self.push_data(p.from_client, vec![(p.ts, 0, p.data, 0)], false);
+            self.quic_ids.push(p.stream);
         }
-        out.version = version;
-        out.app = Some(if h3 { "h3" } else { "quic" });
-        out
+        self.app = Some(if h3 { "h3" } else { "quic" });
     }
 
     /// Remove data that arrived before `ts`; what's removed from each side is
@@ -368,6 +420,7 @@ impl Stream {
             }
         }
         self.version += 1;
+        self.trimmed += 1;
     }
 
     /// Bytes waiting for a missing segment (shown as a hint in the UI).
@@ -609,6 +662,7 @@ impl StreamTable {
                     health: TcpHealth::default(),
                     process: None,
                     quic_ids: Vec::new(),
+                    trimmed: 0,
                     dirs: [DirState::default(), DirState::default()],
                 });
                 self.map.insert(key, id);
