@@ -2156,7 +2156,6 @@ impl PacketariumApp {
                                 ui.close();
                             }
                         });
-                        ui.checkbox(&mut self.autoscroll, "Follow new packets");
                     }
                 });
             });
@@ -3608,6 +3607,46 @@ impl PacketariumApp {
                 })
         });
         self.track_packet_scroll(ui, out.inner, jumped);
+        // Buttons over the list's bottom-right corner: to the first packet, and to the newest.
+        let ps = self.packet_scroll;
+        let show_end = !self.autoscroll && ps.offset < ps.max - 1.0;
+        let show_top = ps.offset > 40.0 && !self.filtered.is_empty();
+        if show_end || show_top {
+            let (mut go_top, mut go_end) = (false, false);
+            let capturing = self.capture.is_some();
+            egui::Area::new(egui::Id::unique("packet_jump"))
+                .fixed_pos(pos2(area.right() - 24.0, area.bottom() - 14.0))
+                .pivot(Align2::RIGHT_BOTTOM)
+                .show(ui.ctx(), |ui| {
+                    ui.horizontal(|ui| {
+                        if show_top
+                            && ui
+                                .add(IconButton::new(Icon::Up, "Top").fill(rgba(34, 34, 78, 235)))
+                                .on_hover_text("Go to the first packet")
+                                .clicked()
+                        {
+                            go_top = true;
+                        }
+                        if show_end {
+                            let (text, tip) = if capturing {
+                                ("Follow new packets", "Go to the newest packet and keep following new ones")
+                            } else {
+                                ("Jump to end", "Go to the last packet")
+                            };
+                            if ui.add(IconButton::new(Icon::Down, text).fill(rgba(100, 76, 200, 235))).on_hover_text(tip).clicked() {
+                                go_end = true;
+                            }
+                        }
+                    });
+                });
+            if go_top {
+                self.autoscroll = false;
+                self.scroll_packet_row = Some(0);
+            }
+            if go_end {
+                self.autoscroll = true;
+            }
+        }
         if let Some(i) = clicked {
             self.selected_packet = Some(i);
             self.autoscroll = false;

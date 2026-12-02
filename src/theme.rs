@@ -107,12 +107,24 @@ pub fn install(ctx: &egui::Context) {
     w.active.corner_radius = r;
 
     w.open = w.hovered;
-    ctx.set_visuals(v);
+    // The look is dark by design: stay dark when the system uses light mode
+    // (egui would otherwise switch to its own light colours).
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, v);
 
-    ctx.global_style_mut(|s| {
+    ctx.style_mut_of(egui::Theme::Dark, |s| {
         s.spacing.item_spacing = Vec2::new(8.0, 6.0);
         s.spacing.button_padding = Vec2::new(10.0, 4.0);
         s.spacing.interact_size.y = 24.0;
+        // Scroll bars always show (thin, wider on hover), and the edges of a list
+        // with more above or below fade out, so it's clear there's more to scroll to.
+        let mut scroll = egui::style::ScrollStyle::thin();
+        scroll.foreground_color = true;
+        scroll.fade.strength = 0.85;
+        scroll.fade.size = 28.0;
+        s.spacing.scroll = scroll;
+        // Drop-down lists tall enough to show the filter builder's fields without scrolling.
+        s.spacing.combo_height = 440.0;
         s.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
         s.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
         s.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
