@@ -111,7 +111,7 @@ pub fn formats(data: &[u8]) {
         10 => sink((quic::parse_datagram(d, None), quic::describe_datagram(d), quicdec::frames(d))),
         11 => sink((
             quic::describe_connection(&[a], &[b]),
-            quicdec::decrypt(&[(true, 0.0, a), (false, 0.001, b)], &tlsdec::KeyLog::default()),
+            quicdec::Session::new(&[(true, 0.0, a), (false, 0.001, b)], &tlsdec::KeyLog::default()).is_ok(),
         )),
         12 => sink((http::parse_stream(d, &[]), http::dechunk(d), http::parse_head_lenient(d), curl::commands(a, b, true, "h"))),
         13 => {
@@ -122,7 +122,7 @@ pub fn formats(data: &[u8]) {
         15 => sink((frames::detect(d), frames::strings(d, 4, 64))),
         16 => sink((inflate("gzip", d), inflate("deflate", d), inflate("br", d), raw_inflater()(d))),
         17 => sink(websocket::detect(a, b)),
-        18 => sink((tls::plaintext_handshake(d), tlsdec::decrypt(a, b, &tlsdec::KeyLog::default()))),
+        18 => sink((tls::plaintext_handshake(d), tlsdec::Session::new(a, b, &tlsdec::KeyLog::default()).is_ok())),
         _ => {
             let text = String::from_utf8_lossy(d);
             sink((decode::text_view(d), decode::hexdump(d, 4096), decode::pretty_json(&text), decode::json_sections(d, "body")));

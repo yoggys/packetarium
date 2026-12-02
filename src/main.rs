@@ -17,6 +17,7 @@ mod app;
 mod assoc;
 mod capture;
 mod clock;
+mod convview;
 mod crash;
 mod crypto;
 mod decode;

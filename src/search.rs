@@ -103,38 +103,6 @@ pub fn all(hay: &[u8], pat: &Pattern, limit: usize) -> Vec<Range<usize>> {
     out
 }
 
-/// Split the first `len` bytes of chunk `chunk` into plain and matched pieces,
-/// using `hits` (chunk index, range) in order, starting at `*next`; `*next`
-/// moves past this chunk's hits. Each piece: (byte range, the hit it shows).
-pub fn split_by_hits(len: usize, chunk: usize, hits: &[(usize, Range<usize>)], next: &mut usize) -> Vec<(Range<usize>, Option<usize>)> {
-    while hits.get(*next).is_some_and(|h| h.0 < chunk) {
-        *next += 1;
-    }
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < len {
-        let (end, hit) = match hits.get(*next).filter(|h| h.0 == chunk && h.1.start < len) {
-            Some((_, r)) if r.end <= pos => {
-                *next += 1;
-                continue;
-            }
-            Some((_, r)) if r.start > pos => (r.start, None),
-            Some((_, r)) => {
-                *next += 1;
-                (r.end.min(len), Some(*next - 1))
-            }
-            None => (len, None),
-        };
-        out.push((pos..end, hit));
-        pos = end;
-    }
-    // Matches past the shown part of this chunk.
-    while hits.get(*next).is_some_and(|h| h.0 == chunk) {
-        *next += 1;
-    }
-    out
-}
-
 /// Where a match was found in a packet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PacketHit {
@@ -191,32 +159,6 @@ mod tests {
         assert_eq!(p.find(b"ab7"), Some(2..3));
         assert_eq!(find(b"aaab", b"ab", false), Some(2..4));
         assert_eq!(find(b"xAb", b"ab", true), Some(1..3));
-    }
-
-    #[test]
-    fn pieces_around_matches() {
-        let hits = vec![(0, 2..4), (0, 6..8), (1, 0..1), (2, 5..9), (4, 0..2)];
-        let mut next = 0;
-        assert_eq!(
-            split_by_hits(10, 0, &hits, &mut next),
-            vec![(0..2, None), (2..4, Some(0)), (4..6, None), (6..8, Some(1)), (8..10, None)]
-        );
-        assert_eq!(next, 2);
-        assert_eq!(split_by_hits(3, 1, &hits, &mut next), vec![(0..1, Some(2)), (1..3, None)]);
-        // Only 7 bytes shown: the match is cut there.
-        assert_eq!(split_by_hits(7, 2, &hits, &mut next), vec![(0..5, None), (5..7, Some(3))]);
-        assert_eq!(next, 4);
-        // A chunk without matches, and an empty one that skips its matches.
-        assert_eq!(split_by_hits(4, 3, &hits, &mut next), vec![(0..4, None)]);
-        assert!(split_by_hits(0, 4, &hits, &mut next).is_empty());
-        assert_eq!(next, 5);
-        // Starting late skips earlier chunks' matches.
-        let mut next = 0;
-        assert_eq!(split_by_hits(9, 2, &hits, &mut next), vec![(0..5, None), (5..9, Some(3))]);
-        // A stray match that starts before the current position can't stall or panic.
-        let odd = vec![(0, 0..3), (0, 1..2), (0, 4..5)];
-        let mut next = 0;
-        assert_eq!(split_by_hits(6, 0, &odd, &mut next), vec![(0..3, Some(0)), (3..4, None), (4..5, Some(2)), (5..6, None)]);
     }
 
     #[test]

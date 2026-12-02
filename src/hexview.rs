@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke};
 
+use crate::convview::{HexIndex, HexRow};
 use crate::stream::Chunk;
 use crate::theme::{self, rgba, with_alpha};
 
@@ -262,53 +263,20 @@ pub fn hex_view(ui: &mut egui::Ui, id: egui::Id, data: &[u8], spans: &[Span], sc
     }
 }
 
-/// One display row of the stream hex view.
-#[derive(Clone, Copy, Debug)]
-pub enum StreamRow {
-    Header { chunk: usize },
-    Bytes { chunk: usize, off: usize },
-}
-
-/// Rows for a stream: a header per chunk, then 16-byte rows. Also returns each
-/// chunk's global start index and its offset within its direction.
-pub fn stream_rows(chunks: &[Chunk]) -> (Vec<StreamRow>, Vec<usize>, Vec<usize>) {
-    let mut rows = Vec::new();
-    let mut base = Vec::with_capacity(chunks.len());
-    let mut dir_off = Vec::with_capacity(chunks.len());
-    let (mut g, mut c_off, mut s_off) = (0usize, 0usize, 0usize);
-    for (ci, c) in chunks.iter().enumerate() {
-        base.push(g);
-        dir_off.push(if c.from_client { c_off } else { s_off });
-        rows.push(StreamRow::Header { chunk: ci });
-        for off in (0..c.data.len()).step_by(16) {
-            rows.push(StreamRow::Bytes { chunk: ci, off });
-        }
-        g += c.data.len();
-        if c.from_client {
-            c_off += c.data.len();
-        } else {
-            s_off += c.data.len();
-        }
-    }
-    (rows, base, dir_off)
-}
-
 /// Hex view of a whole conversation, coloured by direction. `marks`: Find
 /// matches as global byte ranges in order (true for the current one);
 /// `scroll_to_row`: a row to bring into view once.
-#[allow(clippy::too_many_arguments)]
 pub fn stream_hex(
     ui: &mut egui::Ui,
     id: egui::Id,
     chunks: &[Chunk],
-    rows: &[StreamRow],
-    base: &[usize],
-    dir_off: &[usize],
+    index: &HexIndex,
     header: &dyn Fn(usize) -> String,
     marks: &[(Range<usize>, bool)],
     scroll_to_row: Option<usize>,
 ) {
     let g = geo(ui);
+    let (base, dir_off) = (&index.base, &index.dir_off);
     let hover_id = id.with("hover");
     let hovered: Option<usize> = ui.data(|d| d.get_temp::<Option<usize>>(hover_id)).flatten();
     let mut new_hover = None;
@@ -337,11 +305,11 @@ pub fn stream_hex(
         if let Some(row) = scroll_to_row {
             area = area.vertical_scroll_offset(row.saturating_sub(4) as f32 * g.rh);
         }
-        area.show_rows(ui, g.rh, rows.len(), |ui, range| {
+        area.show_rows(ui, g.rh, index.count(), |ui, range| {
             for r in range {
                 let (rect, resp) = ui.allocate_exact_size(vec2(g.width.max(ui.available_width()), g.rh), Sense::hover());
-                match rows[r] {
-                    StreamRow::Header { chunk } => {
+                match index.row(r) {
+                    HexRow::Header { chunk } => {
                         let c = &chunks[chunk];
                         let col = if c.from_client { theme::CLIENT } else { theme::SERVER };
                         let p = ui.painter();
@@ -354,7 +322,7 @@ pub fn stream_hex(
                             with_alpha(col, 200),
                         );
                     }
-                    StreamRow::Bytes { chunk, off } => {
+                    HexRow::Bytes { chunk, off } => {
                         let c = &chunks[chunk];
                         let bytes = &c.data[off..(off + 16).min(c.data.len())];
                         let abs = base[chunk] + off;

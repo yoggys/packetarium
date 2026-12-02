@@ -58,7 +58,8 @@ impl KeyLog {
     }
 }
 
-/// The result of decrypting one connection.
+/// The result of decrypting one connection. (tests check [`Session`] against it).
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct Decrypted {
     pub version: u16,
@@ -71,12 +72,10 @@ pub struct Decrypted {
     pub problem: Option<String>,
 }
 
+#[cfg(test)]
 impl Decrypted {
     pub fn summary(&self) -> String {
-        let mut s = format!("{}, {}", tls::version_name(self.version), suite_name(self.cipher));
-        let total: usize = self.data.iter().map(|d| d.2.len()).sum();
-        let _ = write!(s, ", {} decrypted", super::human_bytes(total as u64));
-        s
+        summary(self.version, self.cipher, self.data.iter().map(|d| d.2.len()).sum())
     }
 }
 
@@ -87,13 +86,15 @@ struct Record<'a> {
     body: &'a [u8],
 }
 
-fn records(b: &[u8]) -> Vec<Record<'_>> {
+/// The complete records at the start of `b`, where the next one starts, and
+/// whether reading stopped at something that isn't a TLS record.
+fn records(b: &[u8]) -> (Vec<Record<'_>>, usize, bool) {
     let mut out = Vec::new();
     let mut p = 0;
     while p + 5 <= b.len() {
         let kind = b[p];
         if !(20..=24).contains(&kind) || b[p + 1] != 3 {
-            break;
+            return (out, p, true);
         }
         let len = u16::from_be_bytes([b[p + 3], b[p + 4]]) as usize;
         if p + 5 + len > b.len() {
@@ -102,7 +103,7 @@ fn records(b: &[u8]) -> Vec<Record<'_>> {
         out.push(Record { offset: p, kind, version: u16::from_be_bytes([b[p + 1], b[p + 2]]), body: &b[p + 5..p + 5 + len] });
         p += 5 + len;
     }
-    out
+    (out, p, false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -249,7 +250,7 @@ fn hellos(client: &[u8], server: &[u8]) -> Result<Hellos, String> {
     Ok(Hellos { client_random, server_random, cipher: sh.cipher, version: sh.version, etm: sh.extensions.contains(&0x0016) })
 }
 
-/// A short label for an error from [`decrypt`], and what the user can do about it.
+/// A short label for an error from [`Session::new`], and what the user can do about it.
 pub fn explain(err: &str) -> (&'static str, &'static str) {
     if err.starts_with("no key for this connection") {
         (
@@ -275,153 +276,279 @@ pub fn explain(err: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// Decrypt a connection given both directions' reassembled bytes.
-pub fn decrypt(client: &[u8], server: &[u8], keys: &KeyLog) -> Result<Decrypted, String> {
-    let Hellos { client_random: cr, server_random: sr, cipher: cipher_id, version, etm } = hellos(client, server)?;
-    if version < 0x0303 {
-        return Err(format!("{} can't be decrypted, only TLS 1.2 and 1.3", tls::version_name(version)));
+/// How one direction's records are opened.
+enum Opener {
+    /// TLS 1.3: handshake keys until this side's Finished, then application keys.
+    Tls13 { keys: Keys13, app: Option<Vec<u8>>, in_handshake: bool, hs_buf: Vec<u8> },
+    /// TLS 1.2 CBC, after ChangeCipherSpec.
+    Cbc { aes: Aes, mac_hash: Hash, mac_key: Vec<u8>, etm: bool },
+    /// TLS 1.2 AEAD, after ChangeCipherSpec. ChaCha20 has a 12-byte IV; AES-GCM
+    /// a 4-byte salt and an explicit nonce in each record.
+    Aead { aead: Aead, iv: Vec<u8>, chacha: bool },
+}
+
+/// One direction of a [`Session`].
+struct Side {
+    opener: Opener,
+    seq: u64,
+    /// TLS 1.2: ChangeCipherSpec seen, so records are encrypted from here on.
+    encrypted: bool,
+    /// Where the next unread record starts in this direction's data.
+    pos: usize,
+    /// Stopped for good (a record didn't decrypt, or the data isn't TLS).
+    done: bool,
+}
+
+/// Decryption of one connection that keeps its keys and position, so data that
+/// arrives later (during a live capture) is decrypted without starting over.
+pub struct Session {
+    pub version: u16,
+    pub cipher: u16,
+    suite: (Cipher, Hash),
+    sides: [Side; 2],
+    /// Decrypted handshake bytes per direction (client, server).
+    pub handshake: [Vec<u8>; 2],
+    /// Set when decryption stopped early (e.g. a key or record was missing).
+    pub problem: Option<String>,
+    /// Application data bytes decrypted so far.
+    pub total: usize,
+}
+
+impl Session {
+    /// Find the connection's keys. `client` and `server` are the start of each
+    /// direction's data; only the hellos are read here, and [`Session::feed`]
+    /// then reads every direction from its beginning.
+    pub fn new(client: &[u8], server: &[u8], keys: &KeyLog) -> Result<Session, String> {
+        let Hellos { client_random: cr, server_random: sr, cipher: cipher_id, version, etm } = hellos(client, server)?;
+        if version < 0x0303 {
+            return Err(format!("{} can't be decrypted, only TLS 1.2 and 1.3", tls::version_name(version)));
+        }
+        let secrets = keys
+            .get(&cr)
+            .ok_or_else(|| format!("no key for this connection in the key log (client random {}…)", &crate::crypto::hex(&cr)[..16]))?;
+        let (cipher, hash) = suite(cipher_id)
+            .ok_or_else(|| format!("cipher suite 0x{cipher_id:04x} can't be decrypted (only AES-GCM, AES-CBC and ChaCha20-Poly1305)"))?;
+        let side = |opener: Opener| Side { opener, seq: 0, encrypted: false, pos: 0, done: false };
+        let sides: [Side; 2] = if version == 0x0304 {
+            let make = |hs: &Option<Vec<u8>>, app: &Option<Vec<u8>>| -> Result<Side, String> {
+                let hs = hs.as_ref().ok_or("the key log has no handshake secret for this connection")?;
+                let keys = keys13(cipher, hash, hs).ok_or("bad key")?;
+                Ok(side(Opener::Tls13 { keys, app: app.clone(), in_handshake: true, hs_buf: Vec::new() }))
+            };
+            [make(&secrets.client_hs, &secrets.client_app)?, make(&secrets.server_hs, &secrets.server_app)?]
+        } else if let Some(mac_hash) = cbc_mac(cipher_id) {
+            let master = secrets.master.as_ref().ok_or("the key log has no master secret for this connection")?;
+            let (ml, kl) = (mac_hash.len(), cipher.key_len());
+            let mut seed = sr.clone();
+            seed.extend_from_slice(&cr);
+            // TLS 1.2 CBC: MAC keys then encryption keys; IVs travel in each record.
+            let kb = tls12_prf(hash, master, b"key expansion", &seed, 2 * ml + 2 * kl);
+            let make = |mac_key: &[u8], key: &[u8]| -> Result<Side, String> {
+                let aes = Aes::new(key).ok_or("bad key")?;
+                Ok(side(Opener::Cbc { aes, mac_hash, mac_key: mac_key.to_vec(), etm }))
+            };
+            [make(&kb[..ml], &kb[2 * ml..2 * ml + kl])?, make(&kb[ml..2 * ml], &kb[2 * ml + kl..2 * ml + 2 * kl])?]
+        } else {
+            let master = secrets.master.as_ref().ok_or("the key log has no master secret for this connection")?;
+            let kl = cipher.key_len();
+            let chacha = cipher == Cipher::ChaCha;
+            let ivl = if chacha { 12 } else { 4 };
+            let mut seed = sr.clone();
+            seed.extend_from_slice(&cr);
+            let kb = tls12_prf(hash, master, b"key expansion", &seed, 2 * kl + 2 * ivl);
+            let make = |key: &[u8], iv: &[u8]| -> Result<Side, String> {
+                let aead = cipher.aead(key).ok_or("bad key")?;
+                Ok(side(Opener::Aead { aead, iv: iv.to_vec(), chacha }))
+            };
+            [make(&kb[..kl], &kb[2 * kl..2 * kl + ivl])?, make(&kb[kl..2 * kl], &kb[2 * kl + ivl..])?]
+        };
+        Ok(Session { version, cipher: cipher_id, suite: (cipher, hash), sides, handshake: Default::default(), problem: None, total: 0 })
     }
-    let secrets = keys
-        .get(&cr)
-        .ok_or_else(|| format!("no key for this connection in the key log (client random {}…)", &crate::crypto::hex(&cr)[..16]))?;
-    let (cipher, hash) = suite(cipher_id)
-        .ok_or_else(|| format!("cipher suite 0x{cipher_id:04x} can't be decrypted (only AES-GCM, AES-CBC and ChaCha20-Poly1305)"))?;
-    let mut out = Decrypted { version, cipher: cipher_id, ..Default::default() };
-    if version == 0x0304 {
-        for (from_client, data) in [(true, client), (false, server)] {
-            let (hs, app) = if from_client { (&secrets.client_hs, &secrets.client_app) } else { (&secrets.server_hs, &secrets.server_app) };
-            let hs = hs.as_ref().ok_or("the key log has no handshake secret for this connection")?;
-            let mut keys = keys13(cipher, hash, hs).ok_or("bad key")?;
-            let mut seq = 0u64;
-            let mut in_handshake = true;
-            let mut hs_buf: Vec<u8> = Vec::new();
-            for r in records(data) {
-                if r.kind != 23 {
-                    continue;
-                }
-                let mut aad = vec![23u8, (r.version >> 8) as u8, r.version as u8];
-                aad.extend_from_slice(&(r.body.len() as u16).to_be_bytes());
-                let Some(mut plain) = keys.aead.open(&nonce(&keys.iv, seq), &aad, r.body) else {
-                    out.problem =
-                        Some(format!("a {} record didn't decrypt (sequence {seq})", if from_client { "client" } else { "server" }));
-                    break;
-                };
-                seq += 1;
-                while plain.last() == Some(&0) {
-                    plain.pop();
-                }
-                let inner = plain.pop().unwrap_or(0);
-                match inner {
-                    22 => {
+
+    /// Where the next unread record of a direction starts in that direction's
+    /// data, or None once that direction has stopped.
+    pub fn position(&self, from_client: bool) -> Option<usize> {
+        let s = &self.sides[usize::from(!from_client)];
+        (!s.done).then_some(s.pos)
+    }
+
+    /// Decrypt the complete records in `data`, which is a direction's data from
+    /// [`Session::position`] on. Returns its application data: (offset of the
+    /// record in that direction's data, bytes). A record cut off at the end is
+    /// read on a later call, when more data has arrived.
+    pub fn feed(&mut self, from_client: bool, data: &[u8]) -> Vec<(usize, Vec<u8>)> {
+        let mut out = Vec::new();
+        let d = usize::from(!from_client);
+        let (cipher, hash) = self.suite;
+        let side = &mut self.sides[d];
+        if side.done {
+            return out;
+        }
+        let (recs, consumed, bad) = records(data);
+        let base = side.pos;
+        let failed = |seq: u64| Some(format!("a {} record didn't decrypt (sequence {seq})", if from_client { "client" } else { "server" }));
+        for r in recs {
+            let (kind, plain) = match &mut side.opener {
+                Opener::Tls13 { keys, app, in_handshake, hs_buf } => {
+                    if r.kind != 23 {
+                        continue;
+                    }
+                    let mut aad = vec![23u8, (r.version >> 8) as u8, r.version as u8];
+                    aad.extend_from_slice(&(r.body.len() as u16).to_be_bytes());
+                    let Some(mut plain) = keys.aead.open(&nonce(&keys.iv, side.seq), &aad, r.body) else {
+                        self.problem = failed(side.seq);
+                        side.done = true;
+                        break;
+                    };
+                    side.seq += 1;
+                    while plain.last() == Some(&0) {
+                        plain.pop();
+                    }
+                    let inner = plain.pop().unwrap_or(0);
+                    if inner == 22 {
                         hs_buf.extend_from_slice(&plain);
-                        out.handshake[usize::from(!from_client)].extend_from_slice(&plain);
                         // Switch to application keys after this side's Finished.
-                        if in_handshake && tls::handshake_messages(&hs_buf).iter().any(|m| m.0 == 20 && m.2) {
-                            in_handshake = false;
+                        if *in_handshake && tls::handshake_messages(hs_buf).iter().any(|m| m.0 == 20 && m.2) {
+                            *in_handshake = false;
                             match app.as_ref().and_then(|s| keys13(cipher, hash, s)) {
                                 Some(k) => {
-                                    keys = k;
-                                    seq = 0;
+                                    *keys = k;
+                                    side.seq = 0;
                                 }
                                 None => {
-                                    out.problem = Some("the key log has no application secret for this connection".into());
+                                    self.handshake[d].extend_from_slice(&plain);
+                                    self.problem = Some("the key log has no application secret for this connection".into());
+                                    side.done = true;
                                     break;
                                 }
                             }
                         }
                     }
-                    23 => out.data.push((from_client, r.offset, plain)),
-                    _ => {}
+                    (inner, plain)
                 }
+                Opener::Cbc { aes, mac_hash, mac_key, etm } => {
+                    if r.kind == 20 {
+                        side.encrypted = true;
+                        continue;
+                    }
+                    if !side.encrypted {
+                        continue;
+                    }
+                    let Some(plain) = cbc_record(aes, *mac_hash, mac_key, *etm, side.seq, &r) else {
+                        self.problem = failed(side.seq);
+                        side.done = true;
+                        break;
+                    };
+                    side.seq += 1;
+                    (r.kind, plain)
+                }
+                Opener::Aead { aead, iv, chacha } => {
+                    if r.kind == 20 {
+                        side.encrypted = true;
+                        continue;
+                    }
+                    if !side.encrypted {
+                        continue;
+                    }
+                    let (n, ct): ([u8; 12], &[u8]) = if *chacha {
+                        let Ok(iv) = <&[u8; 12]>::try_from(iv.as_slice()) else {
+                            side.done = true;
+                            break;
+                        };
+                        (nonce(iv, side.seq), r.body)
+                    } else {
+                        let Some(explicit) = r.body.get(..8) else {
+                            side.done = true;
+                            break;
+                        };
+                        let mut n = [0u8; 12];
+                        n[..4].copy_from_slice(iv);
+                        n[4..].copy_from_slice(explicit);
+                        (n, &r.body[8..])
+                    };
+                    let mut aad = side.seq.to_be_bytes().to_vec();
+                    aad.push(r.kind);
+                    aad.extend_from_slice(&r.version.to_be_bytes());
+                    aad.extend_from_slice(&(ct.len().saturating_sub(16) as u16).to_be_bytes());
+                    let Some(plain) = aead.open(&n, &aad, ct) else {
+                        self.problem = failed(side.seq);
+                        side.done = true;
+                        break;
+                    };
+                    side.seq += 1;
+                    (r.kind, plain)
+                }
+            };
+            match kind {
+                23 => {
+                    self.total += plain.len();
+                    out.push((base + r.offset, plain));
+                }
+                22 => self.handshake[d].extend_from_slice(&plain),
+                _ => {}
             }
         }
-    } else if let Some(mac_hash) = cbc_mac(cipher_id) {
-        let master = secrets.master.as_ref().ok_or("the key log has no master secret for this connection")?;
-        let (ml, kl) = (mac_hash.len(), cipher.key_len());
-        let mut seed = sr.clone();
-        seed.extend_from_slice(&cr);
-        // TLS 1.2 CBC: MAC keys then encryption keys; IVs travel in each record.
-        let kb = tls12_prf(hash, master, b"key expansion", &seed, 2 * ml + 2 * kl);
-        for (from_client, data) in [(true, client), (false, server)] {
-            let (mac_key, key) =
-                if from_client { (&kb[..ml], &kb[2 * ml..2 * ml + kl]) } else { (&kb[ml..2 * ml], &kb[2 * ml + kl..2 * ml + 2 * kl]) };
-            let aes = Aes::new(key).ok_or("bad key")?;
-            let mut seq = 0u64;
-            let mut encrypted = false;
-            for r in records(data) {
-                if r.kind == 20 {
-                    encrypted = true;
-                    continue;
-                }
-                if !encrypted {
-                    continue;
-                }
-                let Some(plain) = cbc_record(&aes, mac_hash, mac_key, etm, seq, &r) else {
-                    out.problem =
-                        Some(format!("a {} record didn't decrypt (sequence {seq})", if from_client { "client" } else { "server" }));
-                    break;
-                };
-                seq += 1;
-                match r.kind {
-                    23 => out.data.push((from_client, r.offset, plain)),
-                    22 => out.handshake[usize::from(!from_client)].extend_from_slice(&plain),
-                    _ => {}
-                }
-            }
+        if !side.done {
+            side.pos = base + consumed;
+            side.done = bad;
         }
-    } else {
-        let master = secrets.master.as_ref().ok_or("the key log has no master secret for this connection")?;
-        let kl = cipher.key_len();
-        let ivl = if cipher == Cipher::ChaCha { 12 } else { 4 };
-        let mut seed = sr.clone();
-        seed.extend_from_slice(&cr);
-        let kb = tls12_prf(hash, master, b"key expansion", &seed, 2 * kl + 2 * ivl);
-        for (from_client, data) in [(true, client), (false, server)] {
-            let (key, iv) = if from_client { (&kb[..kl], &kb[2 * kl..2 * kl + ivl]) } else { (&kb[kl..2 * kl], &kb[2 * kl + ivl..]) };
-            let aead = cipher.aead(key).ok_or("bad key")?;
-            let mut seq = 0u64;
-            let mut encrypted = false;
-            for r in records(data) {
-                if r.kind == 20 {
-                    encrypted = true;
-                    continue;
-                }
-                if !encrypted {
-                    continue;
-                }
-                let (n, ct): ([u8; 12], &[u8]) = if cipher == Cipher::ChaCha {
-                    (nonce(iv.try_into().map_err(|_| "bad iv")?, seq), r.body)
-                } else {
-                    let Some(explicit) = r.body.get(..8) else { break };
-                    let mut n = [0u8; 12];
-                    n[..4].copy_from_slice(iv);
-                    n[4..].copy_from_slice(explicit);
-                    (n, &r.body[8..])
-                };
-                let mut aad = seq.to_be_bytes().to_vec();
-                aad.push(r.kind);
-                aad.extend_from_slice(&r.version.to_be_bytes());
-                aad.extend_from_slice(&(ct.len().saturating_sub(16) as u16).to_be_bytes());
-                let Some(plain) = aead.open(&n, &aad, ct) else {
-                    out.problem =
-                        Some(format!("a {} record didn't decrypt (sequence {seq})", if from_client { "client" } else { "server" }));
-                    break;
-                };
-                seq += 1;
-                match r.kind {
-                    23 => out.data.push((from_client, r.offset, plain)),
-                    22 => out.handshake[usize::from(!from_client)].extend_from_slice(&plain),
-                    _ => {}
-                }
-            }
-        }
+        out
     }
+
+    pub fn summary(&self) -> String {
+        summary(self.version, self.cipher, self.total)
+    }
+}
+
+fn summary(version: u16, cipher: u16, total: usize) -> String {
+    let mut s = format!("{}, {}", tls::version_name(version), suite_name(cipher));
+    let _ = write!(s, ", {} decrypted", super::human_bytes(total as u64));
+    s
+}
+
+/// Decrypt a connection given both directions' reassembled bytes.
+#[cfg(test)]
+pub fn decrypt(client: &[u8], server: &[u8], keys: &KeyLog) -> Result<Decrypted, String> {
+    let mut session = Session::new(client, server, keys)?;
+    let mut out = Decrypted { version: session.version, cipher: session.cipher, ..Default::default() };
+    for (from_client, data) in [(true, client), (false, server)] {
+        out.data.extend(session.feed(from_client, data).into_iter().map(|(o, d)| (from_client, o, d)));
+    }
+    out.handshake = session.handshake;
+    out.problem = session.problem;
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decrypting the data as it arrives, a few bytes at a time, gives what
+    /// decrypting all of it at once does.
+    fn check_incremental(client: &[u8], server: &[u8], keys: &KeyLog) {
+        let full = decrypt(client, server, keys).unwrap();
+        let side = |v: &[(bool, usize, Vec<u8>)], c: bool| v.iter().filter(|x| x.0 == c).map(|x| (x.1, x.2.clone())).collect::<Vec<_>>();
+        for step in [1, 7, 100, 1000] {
+            let mut s = Session::new(client, server, keys).unwrap();
+            let mut data: Vec<(bool, usize, Vec<u8>)> = Vec::new();
+            let mut have = [0usize; 2];
+            while have[0] < client.len() || have[1] < server.len() {
+                for (from_client, all) in [(true, client), (false, server)] {
+                    let d = usize::from(!from_client);
+                    have[d] = (have[d] + step).min(all.len());
+                    if let Some(p) = s.position(from_client) {
+                        data.extend(s.feed(from_client, &all[p..have[d]]).into_iter().map(|(o, b)| (from_client, o, b)));
+                    }
+                }
+            }
+            for c in [true, false] {
+                assert_eq!(side(&data, c), side(&full.data, c), "step {step}");
+            }
+            assert_eq!(s.handshake, full.handshake, "step {step}");
+            assert_eq!(s.problem, full.problem, "step {step}");
+            assert_eq!(s.summary(), full.summary(), "step {step}");
+        }
+    }
 
     /// A real TLS 1.2 (ECDHE-RSA-AES128-GCM-SHA256) HTTP/1.1 exchange and its key log line.
     #[test]
@@ -485,6 +612,7 @@ mod tests {
         let resp: Vec<u8> = d.data.iter().filter(|x| !x.0).flat_map(|x| x.2.clone()).collect();
         assert!(req.starts_with(b"GET /hello?x=1 HTTP/1.1"));
         assert!(String::from_utf8_lossy(&resp).ends_with(r#"{"hello":"world","path":"/hello?x=1"}"#));
+        check_incremental(&client, &server, &keys);
         assert!(decrypt(&client, &server, &KeyLog::default()).is_err());
     }
 
@@ -541,6 +669,8 @@ mod tests {
         let d = decrypt(&client, &bad, &keys).unwrap();
         assert!(d.problem.as_deref().is_some_and(|p| p.starts_with("a server record didn't decrypt")), "{:?}", d.problem);
         assert!(d.data.iter().all(|x| x.0));
+        check_incremental(&client, &server, &keys);
+        check_incremental(&client, &bad, &keys);
     }
 
     /// A real TLS 1.2 ECDHE-ECDSA-AES256-SHA384 (0xc024), no encrypt-then-MAC: OpenSSL 3.5 on both ends, with its key log line.
@@ -598,6 +728,8 @@ mod tests {
         let d = decrypt(&client, &bad, &keys).unwrap();
         assert!(d.problem.as_deref().is_some_and(|p| p.starts_with("a server record didn't decrypt")), "{:?}", d.problem);
         assert!(d.data.iter().all(|x| x.0));
+        check_incremental(&client, &server, &keys);
+        check_incremental(&client, &bad, &keys);
     }
 }
 

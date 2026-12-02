@@ -5,21 +5,21 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, pos2, text::LayoutJob, vec2, Align2, Color32, CornerRadius, FontId, Galley, Rect, RichText, Sense, TextFormat};
+use eframe::egui::{self, pos2, text::LayoutJob, vec2, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, TextFormat};
 use egui_extras::{Column, TableBuilder};
 
 use crate::assoc;
 use crate::capture::{self, CaptureEvent, CaptureHandle, DeviceInfo};
 use crate::clock;
+use crate::convview;
 use crate::decode::{self, frames, human_bytes, json::Json, quicdec, tlsdec, Section};
 use crate::driver;
 use crate::elevation;
 use crate::export;
 use crate::filter::{self, Filter, NameMap};
-use crate::hexview::{self, Span, StreamRow};
+use crate::hexview::{self, Span};
 use crate::icon;
 use crate::icons::{Icon, IconButton};
 use crate::inflate::{inflate, raw_inflater};
@@ -35,8 +35,6 @@ use crate::stream::{Chunk, Stream, StreamTable};
 use crate::theme::{self, chip, rgba, with_alpha};
 use crate::titlebar;
 
-/// Max bytes rendered in the conversation view (Copy and Save give everything).
-const CONVERSATION_DISPLAY_LIMIT: usize = 512 * 1024;
 /// Most Find matches highlighted in one stream, and in one packet.
 const MAX_STREAM_HITS: usize = 10_000;
 const MAX_PACKET_HITS: usize = 1_000;
@@ -267,22 +265,125 @@ struct KeyLogState {
     path: String,
     keys: tlsdec::KeyLog,
     modified: Option<std::time::SystemTime>,
-    /// Bumped on every reload (invalidates decrypted streams).
-    generation: u64,
     checked: Instant,
 }
 
-/// A stream's decryption result: (stream version, key log generation) it was made for.
+/// A conversation's decryption, kept up to date as the conversation grows:
+/// only data that arrived since the last update is decrypted.
 struct DecState {
-    key: (u64, u64),
+    /// The stream version it was last brought up to.
+    version: u64,
     at: Instant,
-    /// The decrypted copy and a description, or why it couldn't be decrypted.
-    result: Result<(Stream, String), String>,
+    /// A description, or why it couldn't be decrypted.
+    result: Result<String, String>,
+    /// The session and the copy it fills; None until the connection's keys are found.
+    live: Option<Live>,
+}
+
+struct Live {
+    session: DecSession,
+    /// The stream with its data replaced by the decrypted data.
+    copy: Stream,
+    /// The stream's `trimmed` when the session started: data cut from its
+    /// start since then means starting over.
+    trimmed: u64,
+    /// The server certificate's description, and the size of the server
+    /// handshake it was read from.
+    cert: (usize, Option<String>),
+    /// Tells this copy apart from earlier ones of the same stream.
+    serial: u64,
+}
+
+enum DecSession {
+    Tls(Box<tlsdec::Session>),
+    Quic(Box<quicdec::Session>),
+}
+
+impl DecState {
+    /// Decrypted without problems so far, so new keys can't add anything.
+    fn complete(&self) -> bool {
+        self.result.is_ok()
+            && self.live.as_ref().is_some_and(|l| match &l.session {
+                DecSession::Tls(t) => t.problem.is_none(),
+                DecSession::Quic(q) => q.status() == Ok(None),
+            })
+    }
+}
+
+/// How much of the start of each direction is read to find a TLS connection's hellos.
+const HELLO_BYTES: usize = 256 * 1024;
+
+/// Find the keys of a conversation and decrypt what it holds so far.
+fn start_decrypting(s: &Stream, keys: &tlsdec::KeyLog, salt: u64) -> DecState {
+    let session = if s.app == Some("quic") {
+        let datagrams: Vec<(bool, f64, &[u8])> = s.chunks.iter().map(|c| (c.from_client, c.ts, c.data.as_slice())).collect();
+        quicdec::Session::new(&datagrams, keys).map(|q| DecSession::Quic(Box::new(q)))
+    } else {
+        tlsdec::Session::new(&s.side_bytes(true, 0, HELLO_BYTES), &s.side_bytes(false, 0, HELLO_BYTES), keys)
+            .map(|t| DecSession::Tls(Box::new(t)))
+    };
+    match session {
+        Ok(session) => {
+            advance_decrypting(Live { session, copy: s.decrypted_base(salt), trimmed: s.trimmed, cert: (0, None), serial: salt }, s)
+        }
+        Err(e) => DecState { version: s.version, at: Instant::now(), result: Err(e), live: None },
+    }
+}
+
+/// Decrypt what arrived in a conversation since the session last read it.
+fn advance_decrypting(mut live: Live, s: &Stream) -> DecState {
+    live.copy.sync_from(s);
+    let (summary, problem, server_hs, tls13) = match &mut live.session {
+        DecSession::Tls(t) => {
+            let mut pieces = Vec::new();
+            for from_client in [true, false] {
+                if let Some(p) = t.position(from_client) {
+                    let data = s.side_bytes(from_client, p, usize::MAX);
+                    pieces.extend(t.feed(from_client, &data).into_iter().map(|(o, d)| (from_client, o, d)));
+                }
+            }
+            live.copy.append_decrypted(s, pieces);
+            let problem = t.problem.as_ref().map(|p| format!("Stopped early: {p}"));
+            (Ok(t.summary()), problem, t.handshake[1].clone(), t.version == 0x0304)
+        }
+        DecSession::Quic(q) => {
+            let datagrams: Vec<(bool, f64, &[u8])> =
+                s.chunks.iter().skip(q.next()).map(|c| (c.from_client, c.ts, c.data.as_slice())).collect();
+            let pieces = q.update(&datagrams);
+            let [_, server_hs] = q.handshake();
+            let alpn = q.alpn(&server_hs);
+            live.copy.append_quic(pieces, alpn.as_deref().is_some_and(|a| a.starts_with("h3")));
+            match q.status() {
+                Ok(problem) => (Ok(q.summary(alpn.as_deref())), problem.map(|p| format!("Not everything decrypted: {p}")), server_hs, true),
+                Err(e) => (Err(e), None, Vec::new(), true),
+            }
+        }
+    };
+    if live.cert.0 != server_hs.len() {
+        live.cert = (server_hs.len(), server_certificate(&server_hs, tls13));
+    }
+    let result = summary.map(|mut info| {
+        if let Some(p) = problem {
+            info.push_str(&format!("\n{p}"));
+        }
+        if let Some(c) = &live.cert.1 {
+            info.push_str(&format!("\n\nServer certificate\n{c}"));
+        }
+        info
+    });
+    DecState { version: s.version, at: Instant::now(), result, live: Some(live) }
+}
+
+/// Which data [`view_stream`] shows: the decrypted copy's serial (0 for the
+/// stream itself), and how often the stream's start was cut.
+fn view_source(streams: &StreamTable, decrypted: &HashMap<usize, DecState>, sid: usize) -> (u64, u64) {
+    let serial = decrypted.get(&sid).filter(|d| d.result.is_ok()).and_then(|d| d.live.as_ref()).map_or(0, |l| l.serial);
+    (serial, streams.streams[sid].trimmed)
 }
 
 /// The stream to show: its decrypted copy when there is one.
 fn view_stream<'a>(streams: &'a StreamTable, decrypted: &'a HashMap<usize, DecState>, sid: usize) -> &'a Stream {
-    decrypted.get(&sid).and_then(|d| d.result.as_ref().ok()).map(|(s, _)| s).unwrap_or(&streams.streams[sid])
+    decrypted.get(&sid).filter(|d| d.result.is_ok()).and_then(|d| d.live.as_ref()).map(|l| &l.copy).unwrap_or(&streams.streams[sid])
 }
 
 /// The server's first certificate in a decrypted handshake, described.
@@ -322,8 +423,6 @@ struct Find {
     packet_scroll: Option<(usize, usize, u8)>,
     /// The Find box had the cursor; it keeps it until you click elsewhere, press Tab or Escape.
     keep_focus: bool,
-    /// Changes whenever the highlighted matches change (cached stream views rebuild).
-    stamp: u64,
     /// When the text was last edited: the search runs once typing pauses.
     edited: Option<Instant>,
     focus: bool,
@@ -334,6 +433,8 @@ struct StreamHits {
     sid: usize,
     version: u64,
     at: Instant,
+    /// How long the search took.
+    cost: Duration,
     /// (chunk index, byte range in the chunk), in order.
     hits: Vec<(usize, std::ops::Range<usize>)>,
 }
@@ -355,7 +456,6 @@ impl Default for Find {
             scroll_frames: 0,
             packet_scroll: None,
             keep_focus: false,
-            stamp: 0,
             edited: None,
             focus: false,
         }
@@ -392,25 +492,50 @@ struct PacketCache {
     spans: Vec<Span>,
 }
 
+/// The Decoded tab's sections.
 struct StreamCache {
     sid: usize,
     version: u64,
-    tab: StreamTab,
-    width: u32,
-    compact: bool,
-    galley: Option<Arc<Galley>>,
     decoded: Vec<Section>,
     built_at: Instant,
-    /// `Find::stamp` the highlights were drawn for, and how far down the text the current match's row starts.
-    find_stamp: u64,
-    hit_y: Option<f32>,
+    /// How long building it took.
+    cost: Duration,
 }
+
+/// The Conversation tab's rows (only the ones on screen are laid out).
+struct ConvCache {
+    sid: usize,
+    /// Which data the rows are for: the decrypted copy's serial (0 for the
+    /// stream itself) and the stream's `trimmed`.
+    source: (u64, u64),
+    version: u64,
+    rows: convview::Rows,
+    /// A new width waiting to settle before a big conversation is wrapped again.
+    resize: Option<(usize, Instant)>,
+}
+
+/// Font of the Conversation tab.
+fn conv_font() -> FontId {
+    FontId::monospace(12.5)
+}
+
+/// Conversations bigger than this are wrapped again for a new width only once it stops changing.
+const CONV_RESIZE_SETTLE_BYTES: usize = 1 << 20;
 
 struct MsgCache {
     sid: usize,
     version: u64,
     list: frames::MessageList,
     built_at: Instant,
+    /// How long building it took.
+    cost: Duration,
+}
+
+/// While capturing, a view of a growing conversation that took `cost` to
+/// build is rebuilt at most every `min`, or less often when building is slow,
+/// so it never takes more than a tenth of the time.
+fn rebuild_due(built_at: Instant, cost: Duration, min: Duration) -> bool {
+    built_at.elapsed() >= min.max(cost * 10)
 }
 
 struct MsgDetail {
@@ -427,10 +552,10 @@ struct MsgDetail {
 
 struct HexRows {
     sid: usize,
+    /// See `ConvCache::source`.
+    source: (u64, u64),
     version: u64,
-    rows: Vec<StreamRow>,
-    base: Vec<usize>,
-    dir_off: Vec<usize>,
+    index: convview::HexIndex,
 }
 
 struct StatsCache {
@@ -685,6 +810,7 @@ pub struct PacketariumApp {
     msg_filter_key: Option<(String, usize, u64)>,
     packet_cache: Option<PacketCache>,
     stream_cache: Option<StreamCache>,
+    conv_cache: Option<ConvCache>,
     msg_cache: Option<MsgCache>,
     msg_detail: Option<MsgDetail>,
     hex_rows: Option<HexRows>,
@@ -742,6 +868,8 @@ pub struct PacketariumApp {
     /// Saving packets dropped by the memory limit, in the background.
     save_job: Option<Receiver<Result<String, String>>>,
     decrypted: HashMap<usize, DecState>,
+    /// Numbers decrypted copies, so each has versions of its own.
+    dec_serial: u64,
 }
 
 fn kind_index(kind: FilterKind) -> usize {
@@ -817,6 +945,7 @@ impl PacketariumApp {
             msg_filter_key: None,
             packet_cache: None,
             stream_cache: None,
+            conv_cache: None,
             msg_cache: None,
             msg_detail: None,
             hex_rows: None,
@@ -856,6 +985,7 @@ impl PacketariumApp {
             env_job: None,
             save_job: None,
             decrypted: HashMap::new(),
+            dec_serial: 0,
         };
         let driver_ready = matches!(app.driver, DriverSetup::Ready);
         if driver_ready {
@@ -1134,6 +1264,7 @@ impl PacketariumApp {
         self.selected_msg = None;
         self.packet_cache = None;
         self.stream_cache = None;
+        self.conv_cache = None;
         self.msg_cache = None;
         self.msg_detail = None;
         self.hex_rows = None;
@@ -1247,6 +1378,7 @@ impl PacketariumApp {
         self.procs = None;
         self.streams.flush_all();
         self.stream_cache = None;
+        self.conv_cache = None;
         self.msg_cache = None;
         self.hex_rows = None;
     }
@@ -1396,8 +1528,14 @@ impl PacketariumApp {
         let mut gone_dec = Vec::new();
         self.decrypted = std::mem::take(&mut self.decrypted)
             .into_iter()
-            .filter_map(|(sid, d)| match new_sid(sid) {
-                Some(n) => Some((n, d)),
+            .filter_map(|(sid, mut d)| match new_sid(sid) {
+                Some(n) => {
+                    // The copy's packet numbers follow the stream's.
+                    if let Some(l) = d.live.as_mut() {
+                        l.copy.sync_from(&self.streams.streams[n]);
+                    }
+                    Some((n, d))
+                }
                 None => {
                     gone_dec.push(d);
                     None
@@ -1430,6 +1568,7 @@ impl PacketariumApp {
         self.selected_msg = None;
         self.packet_cache = None;
         self.stream_cache = None;
+        self.conv_cache = None;
         self.msg_cache = None;
         self.msg_detail = None;
         self.msg_filter_key = None;
@@ -3689,6 +3828,7 @@ impl PacketariumApp {
 
     fn invalidate_stream_views(&mut self) {
         self.stream_cache = None;
+        self.conv_cache = None;
         self.msg_cache = None;
         self.msg_detail = None;
         self.hex_rows = None;
@@ -3696,8 +3836,9 @@ impl PacketariumApp {
 
     /// Start using a key log file (it may not exist yet; it's re-read when it changes).
     fn load_keylog(&mut self, path: String) {
-        let generation = self.keylog.as_ref().map_or(0, |k| k.generation) + 1;
-        self.keylog = Some(KeyLogState { path, keys: tlsdec::KeyLog::default(), modified: None, generation, checked: Instant::now() });
+        self.keylog = Some(KeyLogState { path, keys: tlsdec::KeyLog::default(), modified: None, checked: Instant::now() });
+        self.decrypted.clear();
+        self.invalidate_stream_views();
         self.reload_keylog();
     }
 
@@ -3710,9 +3851,13 @@ impl PacketariumApp {
         }
         k.modified = modified;
         k.keys = std::fs::read_to_string(&k.path).map(|t| tlsdec::KeyLog::parse(&t)).unwrap_or_default();
-        k.generation += 1;
-        self.decrypted.clear();
-        self.invalidate_stream_views();
+        // Browsers add keys as they open connections: conversations decrypted
+        // without problems keep going; the others try again with the new keys.
+        let before = self.decrypted.len();
+        self.decrypted.retain(|_, d| d.complete());
+        if self.decrypted.len() != before {
+            self.invalidate_stream_views();
+        }
     }
 
     /// Re-read the key log every couple of seconds if it changed (browsers append to it).
@@ -3791,41 +3936,21 @@ impl PacketariumApp {
         if !quic && s.app != Some("tls") && !decode::tls::looks_like_tls(first_client) {
             return;
         }
-        let key = (s.version, k.generation);
         if let Some(d) = self.decrypted.get(&sid) {
-            if d.key == key || (self.capture.is_some() && d.at.elapsed() < Duration::from_millis(800)) {
+            // While capturing, catch up a few times a second: each update reads only the new data.
+            if d.version == s.version || (self.capture.is_some() && d.at.elapsed() < Duration::from_millis(300)) {
                 return;
             }
         }
-        let result = if quic {
-            let datagrams: Vec<(bool, f64, &[u8])> = s.chunks.iter().map(|c| (c.from_client, c.ts, c.data.as_slice())).collect();
-            quicdec::decrypt(&datagrams, &k.keys).map(|d| {
-                let mut info = d.summary();
-                if let Some(p) = &d.problem {
-                    info.push_str(&format!("\nNot everything decrypted: {p}"));
-                }
-                if let Some(c) = server_certificate(&d.handshake[1], true) {
-                    info.push_str(&format!("\n\nServer certificate\n{c}"));
-                }
-                let h3 = d.alpn.as_deref().is_some_and(|a| a.starts_with("h3"));
-                (s.quic_copy(&d.pieces, h3, k.generation), info)
-            })
-        } else {
-            let side = |client: bool| -> Vec<u8> {
-                s.chunks.iter().filter(|c| c.from_client == client).flat_map(|c| c.data.iter().copied()).collect()
-            };
-            tlsdec::decrypt(&side(true), &side(false), &k.keys).map(|d| {
-                let mut info = d.summary();
-                if let Some(p) = &d.problem {
-                    info.push_str(&format!("\nStopped early: {p}"));
-                }
-                if let Some(c) = server_certificate(&d.handshake[1], d.version == 0x0304) {
-                    info.push_str(&format!("\n\nServer certificate\n{c}"));
-                }
-                (s.decrypted_copy(&d.data, k.generation), info)
-            })
+        let live = self.decrypted.remove(&sid).and_then(|d| d.live).filter(|l| l.trimmed == s.trimmed);
+        let state = match live {
+            Some(live) => advance_decrypting(live, s),
+            None => {
+                self.dec_serial += 1;
+                start_decrypting(s, &k.keys, self.dec_serial)
+            }
         };
-        self.decrypted.insert(sid, DecState { key, at: Instant::now(), result });
+        self.decrypted.insert(sid, state);
     }
 
     /// Per-direction traffic graph of a stream, rebuilt when it gains packets.
@@ -3950,7 +4075,6 @@ impl PacketariumApp {
             self.find.stream_hits = None;
             self.find.hit_index = None;
             self.find.packet_scroll = None;
-            self.find.stamp += 1;
         }
     }
 
@@ -3985,7 +4109,6 @@ impl PacketariumApp {
             self.find.pattern = None;
             self.find.stream_hits = None;
             self.find.hit_index = None;
-            self.find.stamp += 1;
         }
         if self.find.text.is_empty() {
             return;
@@ -4100,7 +4223,6 @@ impl PacketariumApp {
     fn show_stream_hit(&mut self, i: usize) {
         self.find.hit_index = Some(i);
         self.find.scroll_frames = 2;
-        self.find.stamp += 1;
         if matches!(self.stream_tab, StreamTab::Decoded | StreamTab::Messages) {
             self.stream_tab = StreamTab::Conversation;
         }
@@ -4112,16 +4234,16 @@ impl PacketariumApp {
         let Some(pat) = self.find.pattern.as_ref().filter(|_| self.find.open) else {
             if self.find.stream_hits.take().is_some() {
                 self.find.hit_index = None;
-                self.find.stamp += 1;
             }
             return;
         };
         if let Some(h) = self.find.stream_hits.as_ref().filter(|h| h.sid == sid) {
             // While capturing, the stream grows every frame: search it again at most once a second.
-            if h.version == s.version || (self.capture.is_some() && h.at.elapsed() < Duration::from_secs(1)) {
+            if h.version == s.version || (self.capture.is_some() && !rebuild_due(h.at, h.cost, Duration::from_secs(1))) {
                 return;
             }
         }
+        let started = Instant::now();
         let hits = search::stream_hits(s, pat, MAX_STREAM_HITS);
         if self.find.stream_hits.as_ref().is_none_or(|h| h.sid != sid) {
             self.find.hit_index = None;
@@ -4130,64 +4252,71 @@ impl PacketariumApp {
             self.find.hit_index = (i < hits.len()).then_some(i);
         }
         let first = self.find.hit_index.is_none() && !hits.is_empty();
-        self.find.stream_hits = Some(StreamHits { sid, version: s.version, at: Instant::now(), hits });
-        self.find.stamp += 1;
+        self.find.stream_hits = Some(StreamHits { sid, version: s.version, at: Instant::now(), cost: started.elapsed(), hits });
         if first {
             // Like a browser's find: the first match becomes current and is shown.
             self.show_stream_hit(0);
         }
     }
 
-    fn ensure_stream_cache(&mut self, ui: &egui::Ui, sid: usize, width: f32) {
+    fn ensure_stream_cache(&mut self, sid: usize) {
         let s = view_stream(&self.streams, &self.decrypted, sid);
-        let w = width as u32;
-        if let Some(c) = &self.stream_cache {
-            let same = c.sid == sid
-                && c.tab == self.stream_tab
-                && c.width == w
-                && c.compact == self.compact_binary
-                && (self.stream_tab == StreamTab::Decoded || c.find_stamp == self.find.stamp);
-            let fresh = c.version == s.version || (self.capture.is_some() && c.built_at.elapsed() < Duration::from_millis(500));
-            if same && fresh {
+        if let Some(c) = self.stream_cache.as_ref().filter(|c| c.sid == sid) {
+            if c.version == s.version || (self.capture.is_some() && !rebuild_due(c.built_at, c.cost, Duration::from_millis(500))) {
                 return;
             }
         }
-        let first_ts = self.first_ts.unwrap_or(s.first_ts);
-        let (galley, decoded, hit_y) = match self.stream_tab {
-            StreamTab::Decoded => (None, decode::decode_stream(s, inflate), None),
-            _ => {
-                let hits = self.find.stream_hits.as_ref().filter(|h| h.sid == sid).map_or(&[][..], |h| h.hits.as_slice());
-                let (job, before) = conversation_job(s, self.compact_binary, first_ts, width, hits, self.find.hit_index);
-                // Where the current match is: lay out the text before it and measure.
-                // (Counting characters isn't exact: text shaping can turn one character into several glyphs.)
-                let hit_y = before.map(|b| {
-                    let g = ui.ctx().fonts_mut(|f| f.layout_job(b));
-                    g.rows.last().map_or(0.0, |r| if r.ends_with_newline { r.max_y() } else { r.min_y() })
-                });
-                (Some(ui.ctx().fonts_mut(|f| f.layout_job(job))), Vec::new(), hit_y)
+        let started = Instant::now();
+        let decoded = decode::decode_stream(s, inflate);
+        self.stream_cache = Some(StreamCache { sid, version: s.version, decoded, built_at: Instant::now(), cost: started.elapsed() });
+    }
+
+    /// The Conversation tab's rows for stream `sid`, wrapped at `cols` columns.
+    fn ensure_conv_cache(&mut self, ctx: &egui::Context, sid: usize, cols: usize) {
+        let s = view_stream(&self.streams, &self.decrypted, sid);
+        let source = view_source(&self.streams, &self.decrypted, sid);
+        let compact = self.compact_binary;
+        if !self.conv_cache.as_ref().is_some_and(|c| c.sid == sid && c.source == source && c.rows.compact() == compact) {
+            let mut rows = convview::Rows::new(cols, compact);
+            rows.update(s.chunks.len(), |i| (s.chunks[i].gap_before, s.chunks[i].data.as_slice()));
+            self.conv_cache = Some(ConvCache { sid, source, version: s.version, rows, resize: None });
+            return;
+        }
+        let c = self.conv_cache.as_mut().expect("checked above");
+        if c.rows.cols() != cols {
+            // Wrapping a big conversation again takes a moment: do it once the width settles.
+            let big = s.chunks.iter().map(|c| c.data.len()).sum::<usize>() > CONV_RESIZE_SETTLE_BYTES;
+            let settled = c.resize.is_some_and(|(w, at)| w == cols && at.elapsed() >= Duration::from_millis(150));
+            if !big || settled {
+                c.rows = convview::Rows::new(cols, compact);
+                c.version = s.version.wrapping_sub(1);
+                c.resize = None;
+            } else {
+                if c.resize.is_none_or(|(w, _)| w != cols) {
+                    c.resize = Some((cols, Instant::now()));
+                }
+                ctx.request_repaint_after(Duration::from_millis(150));
             }
-        };
-        self.stream_cache = Some(StreamCache {
-            sid,
-            version: s.version,
-            tab: self.stream_tab,
-            width: w,
-            compact: self.compact_binary,
-            galley,
-            decoded,
-            built_at: Instant::now(),
-            find_stamp: self.find.stamp,
-            hit_y,
-        });
+        } else {
+            c.resize = None;
+        }
+        if c.version != s.version {
+            c.rows.update(s.chunks.len(), |i| (s.chunks[i].gap_before, s.chunks[i].data.as_slice()));
+            c.version = s.version;
+        }
     }
 
     fn ensure_hex_rows(&mut self, sid: usize) {
         let s = view_stream(&self.streams, &self.decrypted, sid);
-        if self.hex_rows.as_ref().is_some_and(|h| h.sid == sid && h.version == s.version) {
-            return;
+        let source = view_source(&self.streams, &self.decrypted, sid);
+        if !self.hex_rows.as_ref().is_some_and(|h| h.sid == sid && h.source == source) {
+            self.hex_rows = Some(HexRows { sid, source, version: s.version.wrapping_sub(1), index: convview::HexIndex::default() });
         }
-        let (rows, base, dir_off) = hexview::stream_rows(&s.chunks);
-        self.hex_rows = Some(HexRows { sid, version: s.version, rows, base, dir_off });
+        let h = self.hex_rows.as_mut().expect("set above");
+        if h.version != s.version {
+            h.index.update(s.chunks.len(), |i| (s.chunks[i].from_client, s.chunks[i].data.len()));
+            h.version = s.version;
+        }
     }
 
     fn stream_detail(&mut self, ui: &mut egui::Ui) {
@@ -4237,7 +4366,7 @@ impl PacketariumApp {
                     chip(ui, format!("program: {n}"), theme::ACCENT2);
                 }
                 match self.decrypted.get(&sid).map(|d| &d.result) {
-                    Some(Ok((_, info))) => {
+                    Some(Ok(info)) => {
                         chip(ui, "decrypted", theme::GOOD).on_hover_text(info.as_str());
                     }
                     Some(Err(e)) => {
@@ -4352,16 +4481,6 @@ impl PacketariumApp {
             self.save_stream_as(sid, kind);
         }
 
-        // A current Find match past the part of the conversation shown as text
-        // is shown in the Hex tab instead (decided before drawing, so the panel
-        // is drawn whole this frame).
-        if self.stream_tab == StreamTab::Conversation && self.find.scroll_frames > 0 && self.find.hit_index.is_some() {
-            self.ensure_stream_cache(ui, sid, ui.available_width() - 16.0);
-            if self.stream_cache.as_ref().is_some_and(|c| c.hit_y.is_none()) {
-                self.stream_tab = StreamTab::Hex;
-                self.status = "This match is past the part of the conversation shown as text, so it's shown in the Hex tab".into();
-            }
-        }
         match self.stream_tab {
             StreamTab::Messages => self.messages_view(ui, sid),
             StreamTab::Hex => {
@@ -4379,50 +4498,70 @@ impl PacketariumApp {
                         .iter()
                         .enumerate()
                         .filter_map(|(i, (c, r))| {
-                            let b = *h.base.get(*c)?;
+                            let b = *h.index.base.get(*c)?;
                             Some((b + r.start..b + r.end, current == Some(i)))
                         })
                         .collect();
-                    let scroll_row = current.filter(|_| scroll).and_then(|i| hits.get(i)).and_then(|(c, r)| {
-                        let row_off = r.start / 16 * 16;
-                        h.rows.iter().position(|row| matches!(row, StreamRow::Bytes { chunk, off } if chunk == c && *off == row_off))
-                    });
+                    let scroll_row = current.filter(|_| scroll).and_then(|i| hits.get(i)).and_then(|(c, r)| h.index.row_of(*c, r.start));
                     let header = |ci: usize| chunk_header(s, &s.chunks[ci], first_ts).trim_end().to_string();
                     let id = egui::Id::unique(("stream_hex", sid));
-                    hexview::stream_hex(ui, id, &s.chunks, &h.rows, &h.base, &h.dir_off, &header, &marks, scroll_row);
+                    hexview::stream_hex(ui, id, &s.chunks, &h.index, &header, &marks, scroll_row);
                 }
             }
-            tab => {
-                let width = ui.available_width() - 16.0;
-                self.ensure_stream_cache(ui, sid, width);
-                let scroll = self.take_scroll_frame(ui.ctx());
+            StreamTab::Decoded => {
+                self.ensure_stream_cache(sid);
                 let cache = self.stream_cache.as_ref().expect("built above");
-                let empty = view_stream(&self.streams, &self.decrypted, sid).chunks.is_empty();
-                let mut area =
-                    egui::ScrollArea::vertical().id_salt(("stream_scroll", sid, tab == StreamTab::Decoded)).auto_shrink([false, false]);
-                // Put the current Find match a third of the way down the view. The
-                // text is the only thing in the scroll area, so its offsets are the galley's.
-                if let Some(y) = cache.hit_y.filter(|_| scroll) {
-                    area = area.vertical_scroll_offset((y - ui.available_height() / 3.0).max(0.0));
-                }
-                area.show(ui, |ui| {
-                    if tab == StreamTab::Decoded {
-                        if cache.decoded.is_empty() {
-                            ui.label(
-                                RichText::new(
-                                    "No HTTP, DNS or TLS here. Open the Messages tab: it splits custom protocols \
-                                         into messages and parses any embedded JSON.",
-                                )
-                                .color(theme::WEAK),
-                            );
-                        } else {
-                            show_sections(ui, &cache.decoded, "stream", &mut self.json_as_text);
-                        }
-                    } else if empty {
-                        ui.label(RichText::new("No payload in this stream yet (only handshakes / ACKs).").color(theme::WEAK));
-                    } else if let Some(g) = &cache.galley {
-                        ui.add(egui::Label::new(g.clone()).selectable(true));
+                egui::ScrollArea::vertical().id_salt(("stream_scroll", sid, true)).auto_shrink([false, false]).show(ui, |ui| {
+                    if cache.decoded.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No HTTP, DNS or TLS here. Open the Messages tab: it splits custom protocols \
+                                     into messages and parses any embedded JSON.",
+                            )
+                            .color(theme::WEAK),
+                        );
+                    } else {
+                        show_sections(ui, &cache.decoded, "stream", &mut self.json_as_text);
                     }
+                });
+            }
+            StreamTab::Conversation => {
+                if view_stream(&self.streams, &self.decrypted, sid).chunks.is_empty() {
+                    ui.label(RichText::new("No payload in this stream yet (only handshakes / ACKs).").color(theme::WEAK));
+                    return;
+                }
+                // The font is monospaced: one character's width gives the columns, its height the row height.
+                let font = conv_font();
+                let (row_h, char_w) = ui.ctx().fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, 'M')));
+                let cols = ((ui.available_width() - 16.0) / char_w.max(1.0)).floor().max(16.0) as usize;
+                self.ensure_conv_cache(ui.ctx(), sid, cols);
+                let scroll = self.take_scroll_frame(ui.ctx());
+                let s = view_stream(&self.streams, &self.decrypted, sid);
+                let rows = &self.conv_cache.as_ref().expect("built above").rows;
+                let hits = self.find.stream_hits.as_ref().filter(|h| h.sid == sid).map_or(&[][..], |h| h.hits.as_slice());
+                let current = self.find.hit_index;
+                let mut area = egui::ScrollArea::vertical().id_salt(("stream_scroll", sid, false)).auto_shrink([false, false]);
+                // Put the current Find match a third of the way down the view.
+                if let Some(row) = current.filter(|_| scroll).and_then(|i| hits.get(i)).and_then(|(c, r)| rows.row_of(*c, r.start)) {
+                    area = area.vertical_scroll_offset((row as f32 * row_h - ui.available_height() / 3.0).max(0.0));
+                }
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    area.show_rows(ui, row_h, rows.rows.len(), |ui, range| {
+                        let (left, top, width) = (ui.max_rect().left(), ui.max_rect().top(), ui.max_rect().width());
+                        for (k, row) in rows.rows[range].iter().enumerate() {
+                            let job = conversation_row(s, row, self.compact_binary, first_ts, hits, current, &font);
+                            if job.is_empty() {
+                                continue;
+                            }
+                            // Each row in its own slot, so one taller glyph can't push the rest down.
+                            let rect = Rect::from_min_size(pos2(left, top + k as f32 * row_h), vec2(width, row_h));
+                            let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                ui.add(egui::Label::new(galley).selectable(true));
+                            });
+                        }
+                    });
                 });
             }
         }
@@ -4433,12 +4572,15 @@ impl PacketariumApp {
     fn ensure_msg_cache(&mut self, sid: usize) {
         let s = view_stream(&self.streams, &self.decrypted, sid);
         if let Some(c) = &self.msg_cache {
-            if c.sid == sid && (c.version == s.version || (self.capture.is_some() && c.built_at.elapsed() < Duration::from_secs(1))) {
+            if c.sid == sid
+                && (c.version == s.version || (self.capture.is_some() && !rebuild_due(c.built_at, c.cost, Duration::from_secs(1))))
+            {
                 return;
             }
         }
+        let started = Instant::now();
         let list = frames::split_stream(s, inflate, raw_inflater);
-        self.msg_cache = Some(MsgCache { sid, version: s.version, list, built_at: Instant::now() });
+        self.msg_cache = Some(MsgCache { sid, version: s.version, list, built_at: Instant::now(), cost: started.elapsed() });
         self.msg_filter_key = None;
     }
 
@@ -5091,48 +5233,48 @@ fn append_bytes(job: &mut LayoutJob, data: &[u8], compact: bool, color: Color32,
     }
 }
 
-/// The Conversation tab's text. `hits`: Find matches as (chunk, byte range),
-/// in order, highlighted (the `current` one stronger). Also returns the text
-/// before the current match, to measure where it is and scroll to it.
-fn conversation_job(
+/// One row of the Conversation tab. `hits`: Find matches as (chunk, byte
+/// range), in order, highlighted (the `current` one stronger).
+fn conversation_row(
     s: &Stream,
+    row: &convview::Row,
     compact: bool,
     first_ts: f64,
-    width: f32,
     hits: &[(usize, std::ops::Range<usize>)],
     current: Option<usize>,
-) -> (LayoutJob, Option<LayoutJob>) {
-    let font = FontId::monospace(12.5);
-    let fmt = |c: Color32| TextFormat::simple(font.clone(), c);
+    font: &FontId,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
-    job.wrap.max_width = width.max(100.0);
-    job.wrap.break_anywhere = true;
-    let mut before = None;
-    let mut next_hit = 0;
-    let mut budget = CONVERSATION_DISPLAY_LIMIT;
-    for (ci, c) in s.chunks.iter().enumerate() {
-        if c.gap_before > 0 {
-            job.append(&format!("[… {} not captured …]\n", human_bytes(c.gap_before)), 0.0, fmt(theme::WARN));
+    let c = &s.chunks[row.chunk];
+    let color = if c.from_client { theme::CLIENT } else { theme::SERVER };
+    match row.kind {
+        convview::Kind::Gap => {
+            job.append(&format!("[… {} not captured …]", human_bytes(c.gap_before)), 0.0, TextFormat::simple(font.clone(), theme::WARN));
         }
-        let color = if c.from_client { theme::CLIENT } else { theme::SERVER };
-        job.append(&chunk_header(s, c, first_ts), 0.0, fmt(with_alpha(color, 150)));
-        let take = c.data.len().min(budget);
-        let data = &c.data[..take];
-        // Plain text up to each match, then the match on its highlight.
-        for (range, mark) in search::split_by_hits(data.len(), ci, hits, &mut next_hit) {
-            if mark.is_some() && mark == current {
-                before = Some(job.clone());
+        convview::Kind::Header => {
+            let header = chunk_header(s, c, first_ts);
+            job.append(header.trim_end(), 0.0, TextFormat::simple(font.clone(), with_alpha(color, 150)));
+        }
+        convview::Kind::Text => {
+            // Plain text up to each match, then the match on its highlight.
+            let mut at = row.range.start;
+            for (r, i) in convview::row_hits(row, hits) {
+                let r = r.start.max(at)..r.end;
+                if r.is_empty() {
+                    continue;
+                }
+                if r.start > at {
+                    append_bytes(&mut job, &c.data[at..r.start], compact, color, None, font);
+                }
+                append_bytes(&mut job, &c.data[r.clone()], compact, color, Some(current == Some(i)), font);
+                at = r.end;
             }
-            append_bytes(&mut job, &data[range], compact, color, mark.map(|i| current == Some(i)), &font);
-        }
-        job.append("\n", 0.0, fmt(color));
-        budget -= take;
-        if budget == 0 {
-            job.append("\n[display truncated — use Copy or Save to get the whole stream]\n", 0.0, fmt(theme::WEAK));
-            break;
+            if row.range.end > at {
+                append_bytes(&mut job, &c.data[at..row.range.end], compact, color, None, font);
+            }
         }
     }
-    (job, before)
+    job
 }
 
 fn conversation_text(s: &Stream, hex: bool, first_ts: f64) -> String {
