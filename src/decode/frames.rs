@@ -155,6 +155,34 @@ impl Message {
     pub fn len(&self) -> usize {
         self.range.len()
     }
+
+    /// Where the body starts in the message, after its length and type fields.
+    pub fn body_start(&self) -> usize {
+        match (self.header_len, self.type_id) {
+            (0, _) => 0,
+            (4, Some(_)) => 8,
+            (h, Some(_)) => h + 2,
+            (h, None) => h,
+        }
+    }
+}
+
+impl MessageList {
+    /// The JSON documents in a message: the JSON found in it, or else what a
+    /// recognised binary encoding (Protobuf, MessagePack, …) decodes to.
+    /// Each with where it starts in the message.
+    pub fn documents(&self, m: &Message, infl: Inflater) -> Vec<(usize, json::Json)> {
+        let buf = &self.buf(m.from_client).data;
+        let mut docs: Vec<(usize, json::Json)> =
+            m.json.iter().filter_map(|r| json::parse(&buf[r.clone()]).map(|j| (r.start - m.range.start, j))).collect();
+        if docs.is_empty() && m.format.is_some() {
+            let skip = m.body_start();
+            if let Some((_, j)) = formats::detect(self.bytes(m).get(skip..).unwrap_or(&[]), infl) {
+                docs.push((skip, j));
+            }
+        }
+        docs
+    }
 }
 
 #[derive(Clone, Debug, Default)]

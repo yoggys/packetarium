@@ -14,14 +14,14 @@ use crate::assoc;
 use crate::capture::{self, CaptureEvent, CaptureHandle, DeviceInfo};
 use crate::clock;
 use crate::convview;
-use crate::decode::{self, frames, human_bytes, json::Json, quicdec, tlsdec, Section};
+use crate::decode::{self, frames, human_bytes, jq, json::Json, quicdec, tlsdec, Section};
 use crate::driver;
 use crate::elevation;
 use crate::export;
 use crate::filter::{self, Filter, NameMap};
 use crate::hexview::{self, Span};
 use crate::icon;
-use crate::icons::{Icon, IconButton};
+use crate::icons::{self, Icon, IconButton};
 use crate::inflate::{inflate, raw_inflater};
 use crate::jsonview::{json_tree, text_lines, BIG_TEXT};
 use crate::overview::{self, Stats};
@@ -258,6 +258,7 @@ enum ExportKind {
     PacketsCsv,
     PacketsJson,
     StreamsCsv,
+    Har,
 }
 
 /// A loaded TLS key log, re-read when the file changes.
@@ -462,6 +463,32 @@ impl Default for Find {
     }
 }
 
+/// What the message in the status bar is about, which sets its icon.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusKind {
+    /// Something is under way (a spinner while it is).
+    Busy,
+    /// A live capture is running (a pulsing dot while it is).
+    Live,
+    /// Something finished (a check mark).
+    Done,
+    Info,
+    /// Something didn't happen, or needs attention.
+    Warn,
+}
+
+/// The latest event, shown at the bottom left.
+struct Status {
+    kind: StatusKind,
+    text: String,
+}
+
+impl Status {
+    fn new(kind: StatusKind, text: impl Into<String>) -> Status {
+        Status { kind, text: text.into() }
+    }
+}
+
 /// What "Save" writes for a conversation.
 #[derive(Clone, Copy)]
 enum SaveKind {
@@ -470,6 +497,7 @@ enum SaveKind {
     Server,
     Messages,
     MessagesJson,
+    Har,
 }
 
 /// Where the packet list was scrolled last frame, to tell when the user scrolls
@@ -541,6 +569,8 @@ fn rebuild_due(built_at: Instant, cost: Duration, min: Duration) -> bool {
 struct MsgDetail {
     key: (usize, u64, usize),
     docs: Vec<(usize, Json)>,
+    /// The JSON query these results are for, and its results (pretty-printed).
+    query: Option<(String, Vec<String>)>,
     /// The binary encoding the documents were decoded from (Protobuf, …), if any.
     format: Option<&'static str>,
     /// Pretty-printed documents, made when the Text view is first shown.
@@ -808,6 +838,10 @@ pub struct PacketariumApp {
     msg_search: String,
     msg_filtered: Vec<usize>,
     msg_filter_key: Option<(String, usize, u64)>,
+    /// The message search as a JSON query (it starts with "."), or why it can't be one.
+    msg_query: Option<Result<jq::Query, String>>,
+    /// With a query: what it gives for each shown message (beside `msg_filtered`).
+    msg_values: Vec<String>,
     packet_cache: Option<PacketCache>,
     stream_cache: Option<StreamCache>,
     conv_cache: Option<ConvCache>,
@@ -819,7 +853,7 @@ pub struct PacketariumApp {
     help_tab: HelpTab,
     logo: Option<egui::TextureHandle>,
 
-    status: String,
+    status: Status,
     error: Option<String>,
     /// Running with admin rights (always true off Windows).
     elevated: bool,
@@ -943,6 +977,8 @@ impl PacketariumApp {
             msg_search: String::new(),
             msg_filtered: Vec::new(),
             msg_filter_key: None,
+            msg_query: None,
+            msg_values: Vec::new(),
             packet_cache: None,
             stream_cache: None,
             conv_cache: None,
@@ -953,7 +989,7 @@ impl PacketariumApp {
             show_help: false,
             help_tab: HelpTab::Shortcuts,
             logo: Some(icon::logo_texture(&cc.egui_ctx)),
-            status: "Ready. Pick an interface and press Start, or import a capture file.".into(),
+            status: Status::new(StatusKind::Info, "Ready. Pick an interface and press Start, or import a capture file."),
             error: None,
             elevated: elevation::is_elevated(),
             ask_admin: true,
@@ -1085,7 +1121,7 @@ impl PacketariumApp {
         if let Some(i) = remembered {
             self.selected_device = i;
         }
-        self.status = "Capture driver ready. Pick an interface and press Start, or import a capture file.".into();
+        self.status = Status::new(StatusKind::Done, "Capture driver ready. Pick an interface and press Start, or import a capture file.");
     }
 
     /// Full-window setup screen shown until the capture driver is installed.
@@ -1232,7 +1268,7 @@ impl PacketariumApp {
         let since = *self.settings_changed.get_or_insert_with(Instant::now);
         if closing || since.elapsed() >= Duration::from_secs(1) {
             if let Err(e) = settings::store(&current) {
-                self.status = format!("Could not save settings: {e}");
+                self.status = Status::new(StatusKind::Warn, format!("Could not save settings: {e}"));
             }
             self.saved_settings = current;
             self.settings_changed = None;
@@ -1308,10 +1344,11 @@ impl PacketariumApp {
         match res {
             Ok(h) => {
                 self.status = match self.source {
-                    SourceKind::Device => {
-                        format!("Capturing on {}", self.devices.get(self.selected_device).map(|d| d.label()).unwrap_or_default())
-                    }
-                    SourceKind::File => format!("Reading {}", h.source),
+                    SourceKind::Device => Status::new(
+                        StatusKind::Live,
+                        format!("Capturing on {}", self.devices.get(self.selected_device).map(|d| d.label()).unwrap_or_default()),
+                    ),
+                    SourceKind::File => Status::new(StatusKind::Busy, format!("Reading {}", h.source)),
                 };
                 self.active_bpf_text = self.bpf.trim().to_string();
                 self.active_bpf = kernel_filter;
@@ -1332,7 +1369,7 @@ impl PacketariumApp {
                 if self.source == SourceKind::Device && !self.elevated && fixable {
                     match elevation::relaunch_elevated(&self.relaunch_args(true)) {
                         Ok(()) => {
-                            self.status = "Restarting as Administrator…".into();
+                            self.status = Status::new(StatusKind::Busy, "Restarting as Administrator…");
                             self.close_requested = true;
                         }
                         Err(why) => self.error = Some(format!("{e}\n{why}")),
@@ -1369,7 +1406,7 @@ impl PacketariumApp {
                     self.ingest(p);
                 }
             }
-            self.status = format!("Stopped · {} packets", self.packets.len());
+            self.status = Status::new(StatusKind::Done, format!("Stopped · {} packets", self.packets.len()));
             self.finish_streams();
         }
     }
@@ -1413,7 +1450,10 @@ impl PacketariumApp {
                     done = true;
                 }
                 CaptureEvent::Finished(msg) => {
-                    self.status = format!("{msg} · {} packets, {} streams", self.packets.len(), self.streams.streams.len());
+                    self.status = Status::new(
+                        StatusKind::Done,
+                        format!("{msg} · {} packets, {} streams", self.packets.len(), self.streams.streams.len()),
+                    );
                     done = true;
                 }
             }
@@ -1491,7 +1531,7 @@ impl PacketariumApp {
         let newer = self.packets.split_off(half);
         let old = std::mem::replace(&mut self.packets, newer);
         self.total_bytes = self.total_bytes.saturating_sub(old.iter().map(|p| p.wire_len as u64).sum());
-        self.status = format!("{reason}: dropped the oldest {half} packets");
+        self.status = Status::new(StatusKind::Warn, format!("{reason}: dropped the oldest {half} packets"));
         // Saving and freeing the old half happen on another thread, so the window keeps going.
         match (self.autosave_dir.clone(), old.first().map(|p| (p.ts, p.linktype))) {
             (Some(dir), Some((ts, linktype))) => {
@@ -1499,7 +1539,7 @@ impl PacketariumApp {
                 let reason = reason.to_string();
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.save_job = Some(rx);
-                self.status = format!("{reason}: saving the oldest {half} packets to {}…", path.display());
+                self.status = Status::new(StatusKind::Busy, format!("{reason}: saving the oldest {half} packets to {}…", path.display()));
                 let _ = std::thread::Builder::new().name("save-old".into()).spawn(move || {
                     let res =
                         std::fs::File::create(&path).and_then(|f| export::write_pcap(std::io::BufWriter::new(f), linktype, old.iter()));
@@ -1695,7 +1735,7 @@ impl PacketariumApp {
 
     fn note_bpf_change(&mut self) {
         if self.capture.is_some() && self.bpf.trim() != self.active_bpf_text {
-            self.status = "Capture filter changed: it applies on the next Start".into();
+            self.status = Status::new(StatusKind::Info, "Capture filter changed: it applies on the next Start");
         }
     }
 
@@ -1716,7 +1756,7 @@ impl PacketariumApp {
 
     fn persist_saved(&mut self) {
         match saved::store(&self.saved) {
-            Ok(()) => self.status = "Saved filters updated".into(),
+            Ok(()) => self.status = Status::new(StatusKind::Done, "Saved filters updated"),
             Err(e) => self.error = Some(format!("Could not save filters: {e}")),
         }
     }
@@ -1803,6 +1843,7 @@ impl PacketariumApp {
                                 (ExportKind::PacketsCsv, "Shown packets as CSV…"),
                                 (ExportKind::PacketsJson, "Shown packets as JSON (with layers)…"),
                                 (ExportKind::StreamsCsv, "Shown streams as CSV…"),
+                                (ExportKind::Har, "HTTP in the shown streams as HAR…"),
                             ] {
                                 if ui.button(label).clicked() {
                                     export = Some(kind);
@@ -2498,7 +2539,9 @@ impl PacketariumApp {
         egui::Panel::bottom("status").frame(frame).show(root, |ui| {
             if let Some(e) = self.error.clone() {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("⚠ {e}")).color(theme::BAD));
+                    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    icons::paint(ui.painter(), Icon::Close, rect, theme::BAD);
+                    ui.label(RichText::new(e).color(theme::BAD));
                     if ui.small_button("dismiss").clicked() {
                         self.error = None;
                     }
@@ -2509,16 +2552,10 @@ impl PacketariumApp {
                 self.app_mem_at = Some(Instant::now());
             }
             ui.horizontal(|ui| {
-                match self.capture.as_ref().and_then(|h| h.progress.as_ref()) {
-                    Some(f) => {
-                        let f = f.fraction();
-                        ui.add(egui::ProgressBar::new(f).desired_width(150.0).text(format!("Loading {:.0}%", f * 100.0)))
-                            .on_hover_text("How much of the file has been read");
-                    }
-                    None if self.capture.is_some() || self.env_job.is_some() => {
-                        ui.spinner();
-                    }
-                    None => {}
+                if let Some(f) = self.capture.as_ref().and_then(|h| h.progress.as_ref()) {
+                    let f = f.fraction();
+                    ui.add(egui::ProgressBar::new(f).desired_width(150.0).text(format!("Loading {:.0}%", f * 100.0)))
+                        .on_hover_text("How much of the file has been read");
                 }
                 // Badges on the right show what stays switched on; the message on the left
                 // is the latest event and gets replaced.
@@ -2569,8 +2606,15 @@ impl PacketariumApp {
                         chip(ui, text, theme::WARN).on_hover_text(tip);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&self.status).color(theme::WEAK)).truncate())
-                            .on_hover_text(self.status.as_str());
+                        // Work under way shows as such only while it still is.
+                        let working = self.capture.is_some() || self.env_job.is_some() || self.save_job.is_some();
+                        let kind = match self.status.kind {
+                            StatusKind::Busy | StatusKind::Live if !working => StatusKind::Info,
+                            k => k,
+                        };
+                        status_icon(ui, kind);
+                        ui.add(egui::Label::new(RichText::new(&self.status.text).color(theme::WEAK)).truncate())
+                            .on_hover_text(self.status.text.as_str());
                     });
                 });
             });
@@ -2939,6 +2983,8 @@ impl PacketariumApp {
                                 ("Host names", "Names are learned from DNS answers, TLS / QUIC server names and HTTP Host headers, so host == example.com works."),
                                 ("Messages", "Streams → Messages splits custom protocols and WebSocket / HTTP/2 traffic into messages and shows JSON, Protobuf, MessagePack and more as a tree."),
                                 ("HTTPS", "Encrypted traffic shows only its handshake, unless you load a key log under HTTPS keys ▾; then it's decrypted."),
+                                ("JSON queries", "In Streams → Messages, a search starting with \".\" is a jq-style query: .user.id, .items[].price, .items[] | select(.price > 10). It lists the messages with a result and shows the values."),
+                                ("HAR files", "Export ▾ → HTTP as HAR (or Save ▾ on a conversation) writes the HTTP requests and responses for browser developer tools, Postman or Fiddler. Decrypted HTTPS, HTTP/2 and HTTP/3 included."),
                                 ("TCP health", "Retransmissions, resets and zero windows are marked in amber; filter them with tcp.problem."),
                                 ("Programs", "During a live capture each connection is matched to its program; see the Program column and the Overview."),
                                 ("Long captures", "Capture Options ▾ can keep only the newest packets in memory and save older ones to files."),
@@ -2970,7 +3016,7 @@ impl PacketariumApp {
                                     ui.label(RichText::new("Open .pcap / .pcapng / .cap files with a double-click or Open with.").color(theme::WEAK));
                                     if ui.button("Open capture files with Packetarium").on_hover_text("Only for your user").clicked() {
                                         match assoc::register_file_types() {
-                                            Ok(m) => self.status = m,
+                                            Ok(m) => self.status = Status::new(StatusKind::Done, m),
                                             Err(e) => self.error = Some(e),
                                         }
                                     }
@@ -3031,9 +3077,13 @@ impl PacketariumApp {
     }
 
     fn export(&mut self, kind: ExportKind) {
+        if kind == ExportKind::Har {
+            self.export_har();
+            return;
+        }
         let streams = kind == ExportKind::StreamsCsv;
         if (streams && self.visible_streams.is_empty()) || (!streams && self.filtered.is_empty()) {
-            self.status = "Nothing to export: nothing is shown".into();
+            self.status = Status::new(StatusKind::Warn, "Nothing to export: nothing is shown");
             return;
         }
         let (title, label, ext, name) = match kind {
@@ -3041,6 +3091,7 @@ impl PacketariumApp {
             ExportKind::PacketsCsv => ("Export the shown packets as CSV", "CSV", "csv", "packets.csv"),
             ExportKind::PacketsJson => ("Export the shown packets as JSON", "JSON", "json", "packets.json"),
             ExportKind::StreamsCsv => ("Export the shown streams as CSV", "CSV", "csv", "streams.csv"),
+            ExportKind::Har => unreachable!("exported above"),
         };
         let Some(path) = rfd::FileDialog::new().set_title(title).add_filter(label, &[ext]).set_file_name(name).save_file() else {
             return;
@@ -3061,9 +3112,62 @@ impl PacketariumApp {
                 export::streams_csv(self.visible_streams.iter().map(|&s| (s, &self.streams.streams[s])), first_ts, &names),
             )
             .map(|_| self.visible_streams.len()),
+            ExportKind::Har => unreachable!("exported above"),
         };
         match res {
-            Ok(n) => self.status = format!("Exported {n} {} to {}", if streams { "streams" } else { "packets" }, path.display()),
+            Ok(n) => {
+                self.status = Status::new(
+                    StatusKind::Done,
+                    format!("Exported {n} {} to {}", if streams { "streams" } else { "packets" }, path.display()),
+                )
+            }
+            Err(e) => self.error = Some(format!("Export failed: {e}")),
+        }
+    }
+
+    /// The HTTP requests and responses of conversations (decrypted when keys are loaded).
+    fn http_entries(&mut self, sids: &[usize]) -> Vec<export::HarEntry> {
+        let mut entries = Vec::new();
+        for &sid in sids {
+            self.ensure_decrypted(sid);
+            let raw = &self.streams.streams[sid];
+            let https = matches!(raw.app, Some("tls" | "quic")) || raw.server.1 == 443;
+            entries.extend(export::http_entries(view_stream(&self.streams, &self.decrypted, sid), sid, https));
+        }
+        entries
+    }
+
+    /// Every HTTP request and response in the shown streams as one HAR file.
+    fn export_har(&mut self) {
+        let sids = self.visible_streams.clone();
+        let entries = self.http_entries(&sids);
+        if entries.is_empty() {
+            self.status = Status::new(
+                StatusKind::Warn,
+                if self.keylog.is_none() {
+                    "No HTTP in the shown streams. For HTTPS, load a key log first (HTTPS keys ▾)."
+                } else {
+                    "No HTTP in the shown streams"
+                },
+            );
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export HTTP as HAR")
+            .add_filter("HTTP Archive", &["har"])
+            .set_file_name("capture.har")
+            .save_file()
+        else {
+            return;
+        };
+        let n = entries.len();
+        match std::fs::write(&path, export::har(entries, inflate)) {
+            Ok(()) => {
+                self.status = Status::new(
+                    StatusKind::Done,
+                    format!("Exported {n} HTTP request{} to {}", if n == 1 { "" } else { "s" }, path.display()),
+                )
+            }
             Err(e) => self.error = Some(format!("Export failed: {e}")),
         }
     }
@@ -3184,6 +3288,16 @@ impl PacketariumApp {
 
     fn save_stream_as(&mut self, sid: usize, kind: SaveKind) {
         let first_ts = self.first_ts.unwrap_or(0.0);
+        let har = if matches!(kind, SaveKind::Har) {
+            let entries = self.http_entries(&[sid]);
+            if entries.is_empty() {
+                self.status = Status::new(StatusKind::Warn, "No HTTP requests in this conversation");
+                return;
+            }
+            export::har(entries, inflate)
+        } else {
+            String::new()
+        };
         self.ensure_decrypted(sid);
         if matches!(kind, SaveKind::Messages | SaveKind::MessagesJson) {
             self.ensure_msg_cache(sid);
@@ -3209,12 +3323,13 @@ impl PacketariumApp {
                     .unwrap_or_default();
                 (format!("stream-{sid}-messages.json"), "JSON", "json", text.into_bytes())
             }
+            SaveKind::Har => (format!("stream-{sid}.har"), "HTTP Archive", "har", har.into_bytes()),
         };
         let Some(path) = rfd::FileDialog::new().set_title("Save").set_file_name(name).add_filter(label, &[ext]).save_file() else {
             return;
         };
         match std::fs::write(&path, data) {
-            Ok(()) => self.status = format!("Saved {}", path.display()),
+            Ok(()) => self.status = Status::new(StatusKind::Done, format!("Saved {}", path.display())),
             Err(e) => self.error = Some(format!("Save failed: {e}")),
         }
     }
@@ -3686,7 +3801,7 @@ impl PacketariumApp {
         }
         if let Some(t) = copy {
             ui.ctx().copy_text(t);
-            self.status = "Copied to clipboard".into();
+            self.status = Status::new(StatusKind::Done, "Copied to clipboard");
         }
         if let Some(sid) = go_stream {
             self.open_stream(sid);
@@ -3902,7 +4017,7 @@ impl PacketariumApp {
         }
         let p = path.display().to_string();
         self.load_keylog(p.clone());
-        self.status = "Setting up browser key logging…".into();
+        self.status = Status::new(StatusKind::Busy, "Setting up browser key logging…");
         self.run_env_job(ctx, move || {
             assoc::set_user_env("SSLKEYLOGFILE", &p)?;
             Ok(format!("Browsers started from now on log their HTTPS keys to {p}. Close all browser windows and open it again."))
@@ -3917,13 +4032,13 @@ impl PacketariumApp {
         self.decrypted.clear();
         self.invalidate_stream_views();
         if was_ours {
-            self.status = "Turning off browser key logging…".into();
+            self.status = Status::new(StatusKind::Busy, "Turning off browser key logging…");
             self.run_env_job(ctx, || {
                 assoc::remove_user_env("SSLKEYLOGFILE")?;
                 Ok("Stopped decrypting. Browsers stop logging their keys once they are restarted.".into())
             });
         } else {
-            self.status = "Stopped decrypting HTTPS".into();
+            self.status = Status::new(StatusKind::Done, "Stopped decrypting HTTPS");
         }
     }
 
@@ -4415,6 +4530,14 @@ impl PacketariumApp {
                             save = Some(SaveKind::MessagesJson);
                             ui.close();
                         }
+                        if ui
+                            .button("HTTP as HAR…")
+                            .on_hover_text("Its HTTP requests and responses, for browser developer tools, Postman, Fiddler, …")
+                            .clicked()
+                        {
+                            save = Some(SaveKind::Har);
+                            ui.close();
+                        }
                     });
                     if ui.button("Copy").on_hover_text("Copy the whole conversation (or decoded view) as text").clicked() {
                         copy = true;
@@ -4455,7 +4578,7 @@ impl PacketariumApp {
                 StreamTab::Conversation => conversation_text(s, false, first_ts),
             };
             ui.ctx().copy_text(text);
-            self.status = "Copied to clipboard".into();
+            self.status = Status::new(StatusKind::Done, "Copied to clipboard");
         }
         if copy_curl {
             let raw = &self.streams.streams[sid];
@@ -4470,11 +4593,11 @@ impl PacketariumApp {
                 decode::curl::commands(&side(true), &side(false), https, &s.server_label())
             };
             if cmds.is_empty() {
-                self.status = "No HTTP requests in this conversation".into();
+                self.status = Status::new(StatusKind::Warn, "No HTTP requests in this conversation");
             } else {
                 let n = cmds.len();
                 ui.ctx().copy_text(cmds.join("\n\n"));
-                self.status = format!("Copied {n} request{} as curl", if n == 1 { "" } else { "s" });
+                self.status = Status::new(StatusKind::Done, format!("Copied {n} request{} as curl", if n == 1 { "" } else { "s" }));
             }
         }
         if let Some(kind) = save {
@@ -4590,17 +4713,38 @@ impl PacketariumApp {
         if self.msg_filter_key.as_ref() == Some(&key) {
             return;
         }
-        let q = self.msg_search.trim().to_lowercase();
-        let type_q: Option<u32> = q.trim_start_matches("type").trim().parse().ok();
-        self.msg_filtered = c
-            .list
-            .messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| q.is_empty() || type_q.is_some_and(|t| m.type_id == Some(t)) || m.preview.to_lowercase().contains(&q))
-            .map(|(i, _)| i)
-            .collect();
+        let messages = &c.list.messages;
+        let text = self.msg_search.trim();
+        self.msg_values.clear();
+        // Starting with "." it's a JSON query: keep the messages it finds something in, and show what.
+        self.msg_query = text.starts_with('.').then(|| jq::Query::parse(text));
+        if let Some(Ok(query)) = &self.msg_query {
+            self.msg_filtered.clear();
+            for (i, m) in messages.iter().enumerate() {
+                let mut found: Vec<String> = Vec::new();
+                for (_, doc) in c.list.documents(m, inflate) {
+                    found.extend(query.run(&doc).iter().filter(|v| jq::truthy(v)).map(|v| v.preview(120)));
+                }
+                if !found.is_empty() {
+                    self.msg_filtered.push(i);
+                    self.msg_values.push(found.join("  ·  "));
+                }
+            }
+        } else {
+            let q = if self.msg_query.is_some() { String::new() } else { text.to_lowercase() };
+            let type_q: Option<u32> = q.trim_start_matches("type").trim().parse().ok();
+            self.msg_filtered = messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| q.is_empty() || type_q.is_some_and(|t| m.type_id == Some(t)) || m.preview.to_lowercase().contains(&q))
+                .map(|(i, _)| i)
+                .collect();
+        }
         self.msg_filter_key = Some(key);
+        // The selected message's query results are worked out again.
+        if let Some(d) = self.msg_detail.as_mut() {
+            d.query = None;
+        }
     }
 
     fn ensure_msg_detail(&mut self, mi: usize) {
@@ -4616,20 +4760,7 @@ impl PacketariumApp {
             m.json.iter().filter_map(|r| decode::json::parse(&buf[r.clone()]).map(|j| (r.start - m.range.start, j))).collect();
         let mut format = None;
         if docs.is_empty() && m.format.is_some() {
-            let skip = if m.header_len == 0 {
-                0
-            } else {
-                m.header_len
-                    + if m.type_id.is_some() {
-                        if m.header_len == 4 {
-                            4
-                        } else {
-                            2
-                        }
-                    } else {
-                        0
-                    }
-            };
+            let skip = m.body_start();
             if let Some((name, j)) = decode::formats::detect(bytes.get(skip..).unwrap_or(&[]), inflate) {
                 format = Some(name);
                 docs.push((skip, j));
@@ -4649,7 +4780,7 @@ impl PacketariumApp {
         let text = decode::text_view(&bytes[..bytes.len().min(MESSAGE_TEXT_LIMIT)]);
         let strings = frames::strings(bytes, 4, 2000);
         let has_json = !docs.is_empty();
-        self.msg_detail = Some(MsgDetail { key, docs, format, pretty: None, text, strings, spans });
+        self.msg_detail = Some(MsgDetail { key, docs, query: None, format, pretty: None, text, strings, spans });
         if !has_json && self.msg_tab == MsgTab::Json {
             self.msg_tab = MsgTab::Strings;
         }
@@ -4690,10 +4821,18 @@ impl PacketariumApp {
                     });
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.msg_search)
-                            .hint_text("search text in previews, or a type number")
+                            .hint_text("search previews, a type number, or a JSON query like .user.id")
                             .desired_width(f32::INFINITY),
                     );
+                    let r = r.on_hover_text(
+                        "A search starting with \".\" is a JSON query, as in jq: .user.id   .items[0]   .items[].price   \
+                         .items[] | select(.price > 10) | .name   ..|.token?\n\
+                         Only messages with a result are listed, and the Preview column shows the results.",
+                    );
                     search_changed = r.changed();
+                    if let Some(Err(e)) = &self.msg_query {
+                        ui.label(RichText::new(format!("JSON query: {e}")).small().color(theme::WARN));
+                    }
                     ui.push_id("msg_table", |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         TableBuilder::new(ui)
@@ -4736,9 +4875,16 @@ impl PacketariumApp {
                                     row.col(|ui| {
                                         ui.label(RichText::new(m.type_id.map(|t| t.to_string()).unwrap_or_default()).color(theme::ACCENT));
                                     });
+                                    let value = self.msg_values.get(row.index());
                                     row.col(|ui| {
-                                        let t =
-                                            RichText::new(&m.preview).color(if m.json.is_empty() { theme::TEXT } else { theme::JSON_STR });
+                                        let t = match value {
+                                            Some(v) => RichText::new(v).color(theme::ACCENT2),
+                                            None => RichText::new(&m.preview).color(if m.json.is_empty() {
+                                                theme::TEXT
+                                            } else {
+                                                theme::JSON_STR
+                                            }),
+                                        };
                                         ui.add(egui::Label::new(t).truncate());
                                     });
                                     if row.response().clicked() {
@@ -4772,6 +4918,16 @@ impl PacketariumApp {
             return;
         };
         self.ensure_msg_detail(mi);
+        // The JSON query from the search box, run on this message's documents.
+        if let (Some(Ok(query)), Some(d)) = (&self.msg_query, self.msg_detail.as_mut()) {
+            let text = self.msg_search.trim();
+            if d.query.as_ref().is_none_or(|(t, _)| t != text) {
+                let results: Vec<String> =
+                    d.docs.iter().flat_map(|(_, doc)| query.run(doc).iter().map(|v| v.pretty()).collect::<Vec<_>>()).collect();
+                d.query = Some((text.to_string(), results));
+            }
+        }
+        let query_results = self.msg_query.as_ref().is_some_and(|q| q.is_ok());
         if self.json_as_text && self.msg_tab == MsgTab::Json {
             if let Some(d) = self.msg_detail.as_mut().filter(|d| d.pretty.is_none()) {
                 d.pretty = Some(d.docs.iter().map(|(_, j)| j.pretty()).collect());
@@ -4810,9 +4966,10 @@ impl PacketariumApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Copy").clicked() {
                     copy = Some(match self.msg_tab {
-                        MsgTab::Json => match &detail.pretty {
-                            Some(p) => p.join("\n\n"),
-                            None => detail.docs.iter().map(|(_, j)| j.pretty()).collect::<Vec<_>>().join("\n\n"),
+                        MsgTab::Json => match (&detail.query, &detail.pretty) {
+                            (Some((_, results)), _) if query_results => results.join("\n"),
+                            (_, Some(p)) => p.join("\n\n"),
+                            _ => detail.docs.iter().map(|(_, j)| j.pretty()).collect::<Vec<_>>().join("\n\n"),
                         },
                         MsgTab::Strings => detail.strings.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>().join("\n"),
                         MsgTab::Text => decode::text_view(bytes),
@@ -4829,6 +4986,23 @@ impl PacketariumApp {
                     MsgTab::Json => {
                         if detail.docs.is_empty() {
                             ui.label(RichText::new("No JSON found in this message.").color(theme::WEAK));
+                        }
+                        if let Some((text, results)) = detail.query.as_ref().filter(|_| query_results && !detail.docs.is_empty()) {
+                            ui.label(
+                                RichText::new(format!("{text}  →  {} result{}", results.len(), if results.len() == 1 { "" } else { "s" }))
+                                    .strong()
+                                    .color(theme::ACCENT2),
+                            );
+                            for r in results.iter().take(1000) {
+                                mono(ui, r);
+                            }
+                            if results.len() > 1000 {
+                                ui.label(
+                                    RichText::new(format!("… and {} more (Copy gives all of them)", results.len() - 1000))
+                                        .color(theme::WEAK),
+                                );
+                            }
+                            ui.separator();
                         }
                         if let Some(f) = detail.format {
                             ui.horizontal(|ui| {
@@ -4873,7 +5047,7 @@ impl PacketariumApp {
         }
         if let Some(c) = copy {
             ui.ctx().copy_text(c);
-            self.status = "Copied to clipboard".into();
+            self.status = Status::new(StatusKind::Done, "Copied to clipboard");
         }
     }
 }
@@ -5358,12 +5532,34 @@ impl eframe::App for PacketariumApp {
     }
 }
 
+/// The icon in front of the status message.
+fn status_icon(ui: &mut egui::Ui, kind: StatusKind) {
+    if kind == StatusKind::Busy {
+        ui.add(egui::Spinner::new().size(14.0));
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+    let p = ui.painter();
+    match kind {
+        StatusKind::Live => {
+            // A "running" light that slowly pulses.
+            let t = ui.input(|i| i.time) as f32;
+            let a = 0.55 + 0.45 * (t * 3.0).sin().abs();
+            p.circle_filled(rect.center(), 4.5, theme::GOOD.gamma_multiply(a));
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        StatusKind::Done => icons::paint(p, Icon::Check, rect, theme::GOOD),
+        StatusKind::Warn => icons::paint(p, Icon::Warning, rect, theme::WARN),
+        StatusKind::Info | StatusKind::Busy => icons::paint(p, Icon::Info, rect, theme::ACCENT2),
+    }
+}
+
 /// Shows a background job's result (status message or error) once it's done.
-fn poll_job(job: &mut Option<Receiver<Result<String, String>>>, status: &mut String, error: &mut Option<String>) {
+fn poll_job(job: &mut Option<Receiver<Result<String, String>>>, status: &mut Status, error: &mut Option<String>) {
     let Some(rx) = job else { return };
     match rx.try_recv() {
         Ok(Ok(msg)) => {
-            *status = msg;
+            *status = Status::new(StatusKind::Done, msg);
             *job = None;
         }
         Ok(Err(e)) => {

@@ -15,7 +15,7 @@ pub mod packet;
 #[path = "../../src/stream.rs"]
 pub mod stream;
 
-use decode::{curl, dns, formats, frames, h3, http, http2, json, lan, quic, quicdec, tls, tlsdec, websocket, x509};
+use decode::{curl, dns, formats, frames, h3, http, http2, jq, json, lan, quic, quicdec, tls, tlsdec, websocket, x509};
 use inflate::{inflate, raw_inflater};
 
 /// Link types the capture can hand over.
@@ -89,7 +89,7 @@ pub fn formats(data: &[u8]) {
     let Some((&which, d)) = data.split_first() else { return };
     let half = d.len() / 2;
     let (a, b) = d.split_at(half);
-    match which % 20 {
+    match which % 21 {
         0 => sink(json::parse(d)),
         1 => sink(json::find_embedded(d, 2, 16)),
         2 => sink(formats::detect(d, inflate)),
@@ -123,6 +123,12 @@ pub fn formats(data: &[u8]) {
         16 => sink((inflate("gzip", d), inflate("deflate", d), inflate("br", d), raw_inflater()(d))),
         17 => sink(websocket::detect(a, b)),
         18 => sink((tls::plaintext_handshake(d), tlsdec::Session::new(a, b, &tlsdec::KeyLog::default()).is_ok())),
+        // A query (the first half, as text) over a JSON document (the second half).
+        19 => {
+            if let (Ok(q), Some(j)) = (jq::Query::parse(&String::from_utf8_lossy(a)), json::parse(b)) {
+                sink(q.run(&j).iter().filter(|v| jq::truthy(v)).count());
+            }
+        }
         _ => {
             let text = String::from_utf8_lossy(d);
             sink((decode::text_view(d), decode::hexdump(d, 4096), decode::pretty_json(&text), decode::json_sections(d, "body")));

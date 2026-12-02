@@ -8,6 +8,7 @@ pub mod h3;
 pub mod hpack_tables;
 pub mod http;
 pub mod http2;
+pub mod jq;
 pub mod json;
 pub mod lan;
 pub mod quic;

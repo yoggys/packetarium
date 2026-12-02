@@ -31,6 +31,12 @@ pub enum Icon {
     Close,
     /// Magnifying glass.
     Search,
+    /// ✓ done
+    Check,
+    /// Triangle with "!" (a warning).
+    Warning,
+    /// Circle with "i" (information).
+    Info,
 }
 
 /// Paint `icon` inside the square `rect`.
@@ -112,6 +118,19 @@ pub fn paint(p: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
         Icon::Close => {
             p.line_segment([at(-0.3, -0.3), at(0.3, 0.3)], stroke);
             p.line_segment([at(-0.3, 0.3), at(0.3, -0.3)], stroke);
+        }
+        Icon::Check => {
+            p.add(Shape::line(vec![at(-0.36, 0.02), at(-0.1, 0.28), at(0.38, -0.28)], stroke));
+        }
+        Icon::Warning => {
+            p.add(Shape::closed_line(vec![at(0.0, -0.42), at(0.46, 0.38), at(-0.46, 0.38)], stroke));
+            p.line_segment([at(0.0, -0.12), at(0.0, 0.12)], stroke);
+            p.circle_filled(at(0.0, 0.25), stroke.width * 0.6, color);
+        }
+        Icon::Info => {
+            p.circle_stroke(c, 0.42 * s, stroke);
+            p.line_segment([at(0.0, -0.04), at(0.0, 0.24)], stroke);
+            p.circle_filled(at(0.0, -0.2), stroke.width * 0.6, color);
         }
     }
 }

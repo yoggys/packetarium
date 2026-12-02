@@ -116,9 +116,16 @@ pub fn dechunk(b: &[u8]) -> (Vec<u8>, usize, bool) {
 /// Parse consecutive HTTP messages from one direction of a reassembled stream.
 /// `request_methods` (for responses) lets us know when a response to HEAD has no body.
 pub fn parse_stream(b: &[u8], request_methods: &[String]) -> (Vec<Message>, usize) {
-    let mut out: Vec<Message> = Vec::new();
+    let (msgs, used) = parse_stream_at(b, request_methods);
+    (msgs.into_iter().map(|(_, m)| m).collect(), used)
+}
+
+/// Like [`parse_stream`], with where each message starts in `b`.
+pub fn parse_stream_at(b: &[u8], request_methods: &[String]) -> (Vec<(usize, Message)>, usize) {
+    let mut out: Vec<(usize, Message)> = Vec::new();
     let mut pos = 0;
     while pos < b.len() {
+        let start = pos;
         let rest = &b[pos..];
         if !looks_like_http(rest) {
             break;
@@ -131,12 +138,12 @@ pub fn parse_stream(b: &[u8], request_methods: &[String]) -> (Vec<Message>, usiz
         let mut msg = Message { first_line: head.first_line.clone(), headers: head.headers.clone(), is_request, ..Default::default() };
         let Some(hlen) = head.len else {
             // Head not complete yet.
-            out.push(msg);
+            out.push((start, msg));
             pos = b.len();
             break;
         };
         let status = status_of(&head.first_line).unwrap_or(0);
-        let resp_index = out.iter().filter(|m| !m.is_request && m.status().is_none_or(|s| s >= 200)).count();
+        let resp_index = out.iter().filter(|(_, m)| !m.is_request && m.status().is_none_or(|s| s >= 200)).count();
         let no_body = !is_request
             && ((100..200).contains(&status)
                 || status == 204
@@ -171,7 +178,7 @@ pub fn parse_stream(b: &[u8], request_methods: &[String]) -> (Vec<Message>, usiz
         }
         let complete = msg.complete;
         let switching = status == 101;
-        out.push(msg);
+        out.push((start, msg));
         if !complete || switching {
             break;
         }
