@@ -37,6 +37,10 @@ pub enum Icon {
     Warning,
     /// Circle with "i" (information).
     Info,
+    /// Arrow up.
+    Up,
+    /// Arrow down.
+    Down,
 }
 
 /// Paint `icon` inside the square `rect`.
@@ -131,6 +135,12 @@ pub fn paint(p: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
             p.circle_stroke(c, 0.42 * s, stroke);
             p.line_segment([at(0.0, -0.04), at(0.0, 0.24)], stroke);
             p.circle_filled(at(0.0, -0.2), stroke.width * 0.6, color);
+        }
+        Icon::Up | Icon::Down => {
+            let d = if icon == Icon::Up { -1.0 } else { 1.0 };
+            p.line_segment([at(0.0, -0.4 * d), at(0.0, 0.38 * d)], stroke);
+            p.line_segment([at(-0.3, 0.1 * d), at(0.0, 0.4 * d)], stroke);
+            p.line_segment([at(0.3, 0.1 * d), at(0.0, 0.4 * d)], stroke);
         }
     }
 }

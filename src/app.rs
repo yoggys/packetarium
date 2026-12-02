@@ -884,6 +884,8 @@ pub struct PacketariumApp {
     find: Find,
     /// Scroll the packet / stream table to this row index once.
     scroll_packet_row: Option<usize>,
+    /// Until when (app time) the packet list's Top / Jump to end buttons stay hidden after one was used.
+    packet_jump_until: f64,
     scroll_stream_row: Option<usize>,
     /// Traffic graph of the selected stream: (stream id, packet count, client series, server series).
     stream_spark: Option<(usize, usize, Vec<u64>, Vec<u64>)>,
@@ -1009,6 +1011,7 @@ impl PacketariumApp {
             columns: Col::ALL.to_vec(),
             find: Find::default(),
             scroll_packet_row: None,
+            packet_jump_until: 0.0,
             scroll_stream_row: None,
             stream_spark: None,
             time_fmt: TimeFmt::Relative,
@@ -2156,7 +2159,6 @@ impl PacketariumApp {
                                 ui.close();
                             }
                         });
-                        ui.checkbox(&mut self.autoscroll, "Follow new packets");
                     }
                 });
             });
@@ -3608,6 +3610,48 @@ impl PacketariumApp {
                 })
         });
         self.track_packet_scroll(ui, out.inner, jumped);
+        // Buttons over the list's bottom-right corner: to the newest packet, and to the first
+        // (above the other when both show). Both stay hidden while a jump is under way, so
+        // neither flashes up or moves under the mouse.
+        let ps = self.packet_scroll;
+        let now = ui.input(|i| i.time);
+        let settled = now >= self.packet_jump_until;
+        let show_end = settled && !self.autoscroll && ps.offset < ps.max - 1.0;
+        let show_top = settled && ps.offset > 40.0 && !self.filtered.is_empty();
+        if !settled {
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(self.packet_jump_until - now));
+        }
+        let corner = pos2(area.right() - 24.0, area.bottom() - 14.0);
+        let floating = |id: &str, y: f32, button: IconButton, tip: &str| {
+            egui::Area::new(egui::Id::unique(id))
+                .fixed_pos(corner - vec2(0.0, y))
+                .pivot(Align2::RIGHT_BOTTOM)
+                .show(ui.ctx(), |ui| ui.add(button).on_hover_text(tip).clicked())
+                .inner
+        };
+        if show_end {
+            let (text, tip) = if self.capture.is_some() {
+                ("Follow new packets", "Go to the newest packet and keep following new ones")
+            } else {
+                ("Jump to end", "Go to the last packet")
+            };
+            if floating("packet_jump_end", 0.0, IconButton::new(Icon::Down, text).fill(rgba(100, 76, 200, 235)), tip) {
+                self.autoscroll = true;
+                self.packet_jump_until = now + 0.4;
+            }
+        }
+        if show_top
+            && floating(
+                "packet_jump_top",
+                if show_end { 34.0 } else { 0.0 },
+                IconButton::new(Icon::Up, "Top").fill(rgba(34, 34, 78, 235)),
+                "Go to the first packet",
+            )
+        {
+            self.autoscroll = false;
+            self.scroll_packet_row = Some(0);
+            self.packet_jump_until = now + 0.4;
+        }
         if let Some(i) = clicked {
             self.selected_packet = Some(i);
             self.autoscroll = false;
