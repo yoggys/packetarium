@@ -1,6 +1,6 @@
 [package]
 name = "packetarium"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 # Needed by the UI library (egui 0.37).
 rust-version = "1.95"
