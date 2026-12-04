@@ -23,7 +23,7 @@ use crate::hexview::{self, Span};
 use crate::icon;
 use crate::icons::{self, Icon, IconButton};
 use crate::inflate::{inflate, raw_inflater};
-use crate::jsonview::{json_tree, text_lines, BIG_TEXT};
+use crate::jsonview::{json_tree, text_lines, text_marked, Highlight, BIG_TEXT};
 use crate::overview::{self, Stats};
 use crate::packet::ParsedPacket;
 use crate::packet::{Layer, TCP_NOTES};
@@ -153,7 +153,25 @@ impl Col {
             Col::Protocol => Column::initial(68.0).at_least(40.0),
             Col::Length => Column::initial(60.0).at_least(40.0),
             Col::Process => Column::initial(120.0).at_least(50.0).clip(true),
-            Col::Info => Column::remainder().clip(true),
+            Col::Info => Column::remainder().at_least(240.0).clip(true),
+        }
+    }
+
+    /// The column's starting width: what the table needs before it scrolls sideways.
+    fn start_width(self, time: TimeFmt) -> f32 {
+        match self {
+            Col::No => 64.0,
+            Col::Time => match time {
+                TimeFmt::Date => 200.0,
+                TimeFmt::Clock => 120.0,
+                TimeFmt::Epoch => 140.0,
+                _ => 90.0,
+            },
+            Col::Source | Col::Destination => 210.0,
+            Col::Protocol => 68.0,
+            Col::Length => 60.0,
+            Col::Process => 120.0,
+            Col::Info => 240.0,
         }
     }
 }
@@ -487,6 +505,19 @@ impl Status {
     fn new(kind: StatusKind, text: impl Into<String>) -> Status {
         Status { kind, text: text.into() }
     }
+}
+
+/// What was clicked on the capture row this frame.
+#[derive(Default)]
+struct BarActions {
+    refresh: bool,
+    start: bool,
+    stop: bool,
+    clear: bool,
+    elevate: bool,
+    open_file: bool,
+    export: Option<ExportKind>,
+    open_recent: Option<String>,
 }
 
 /// What "Save" writes for a conversation.
@@ -831,6 +862,8 @@ pub struct PacketariumApp {
     selected_packet: Option<usize>,
     selected_stream: Option<usize>,
     selected_msg: Option<usize>,
+    /// Scroll the message list to this row once.
+    scroll_msg_row: Option<usize>,
     autoscroll: bool,
     packet_scroll: ListScroll,
     compact_binary: bool,
@@ -906,6 +939,8 @@ pub struct PacketariumApp {
     decrypted: HashMap<usize, DecState>,
     /// Numbers decrypted copies, so each has versions of its own.
     dec_serial: u64,
+    /// How wide the capture row's buttons were last frame (they move to a row of their own when the row is too narrow).
+    capture_buttons_w: f32,
 }
 
 fn kind_index(kind: FilterKind) -> usize {
@@ -972,6 +1007,7 @@ impl PacketariumApp {
             selected_packet: None,
             selected_stream: None,
             selected_msg: None,
+            scroll_msg_row: None,
             autoscroll: true,
             packet_scroll: ListScroll::default(),
             compact_binary: true,
@@ -1025,6 +1061,7 @@ impl PacketariumApp {
             save_job: None,
             decrypted: HashMap::new(),
             dec_serial: 0,
+            capture_buttons_w: 480.0,
         };
         let driver_ready = matches!(app.driver, DriverSetup::Ready);
         if driver_ready {
@@ -1814,147 +1851,183 @@ impl PacketariumApp {
 
     // ───────────────────────────── UI: toolbar ─────────────────────────────
 
+    /// The width the capture source controls need at least (the interface list at 200 points).
+    fn source_min_w(&self) -> f32 {
+        200.0 + 36.0 + 40.0 + 130.0 + 92.0 + if self.elevated { 0.0 } else { 140.0 } + 32.0
+    }
+
+    /// Interface list, refresh, Promiscuous, Options and Run as admin, in `room` points.
+    fn capture_source(&mut self, ui: &mut egui::Ui, room: f32, act: &mut BarActions) {
+        // Little room: the list gives up width first, then Promiscuous and Run as admin show only their icons.
+        let compact = room < 640.0;
+        let promisc_w = if compact { 30.0 } else { 130.0 };
+        let admin_w = match (self.elevated, compact) {
+            (true, _) => 0.0,
+            (false, true) => 44.0,
+            (false, false) => 140.0,
+        };
+        // Refresh button, Promiscuous, Options, Run as admin, the list's own arrow and padding, and the gaps between.
+        let reserve = 40.0 + promisc_w + 92.0 + admin_w + 36.0 + 32.0;
+        let w = (room - reserve).clamp(60.0, 560.0);
+        let sel = self.devices.get(self.selected_device).map(|d| d.label()).unwrap_or_else(|| "(no interfaces found)".into());
+        egui::ComboBox::from_id_salt("device").width(w).selected_text(sel).show_ui(ui, |ui| {
+            for (i, d) in self.devices.iter().enumerate() {
+                ui.selectable_value(&mut self.selected_device, i, d.label()).on_hover_text(&d.name);
+            }
+        });
+        if ui.add(IconButton::new(Icon::Refresh, "")).on_hover_text("Refresh the interface list").clicked() {
+            act.refresh = true;
+        }
+        ui.checkbox(&mut self.promisc, if compact { "" } else { "Promiscuous" })
+            .on_hover_text("Promiscuous: also capture packets addressed to other machines on the network");
+        sticky_menu(ui, "Options ▾", |ui| {
+            ui.label(RichText::new("Keep in memory").strong());
+            for (n, label) in [
+                (0u64, "Unlimited"),
+                (100_000, "100,000 packets"),
+                (500_000, "500,000 packets"),
+                (1_000_000, "1,000,000 packets"),
+                (5_000_000, "5,000,000 packets"),
+            ] {
+                ui.radio_value(&mut self.max_packets, n, label);
+            }
+            ui.label(
+                RichText::new("When the limit is reached, or the computer runs low on memory, the oldest half is dropped.")
+                    .small()
+                    .color(theme::WEAK),
+            );
+            ui.separator();
+            let mut save = self.autosave_dir.is_some();
+            if ui.checkbox(&mut save, "Save dropped packets to a folder (.pcap)").changed() {
+                self.autosave_dir = if save {
+                    rfd::FileDialog::new().set_title("Folder for older packets").pick_folder().map(|d| d.display().to_string())
+                } else {
+                    None
+                };
+                ui.close();
+            }
+            if let Some(d) = &self.autosave_dir {
+                ui.label(RichText::new(d.as_str()).small().color(theme::WEAK));
+            }
+        });
+        if !self.elevated
+            && ui
+                .button(if compact { "🛡" } else { "🛡 Run as admin" })
+                .on_hover_text(
+                    "Restart with Administrator rights (needed for live capture unless the capture driver \
+                     allows normal users). Start does this automatically when it's needed.",
+                )
+                .clicked()
+        {
+            act.elevate = true;
+        }
+    }
+
+    /// Start / Stop, Import, Recent, Export and Clear, laid out right to left.
+    fn capture_buttons(&mut self, ui: &mut egui::Ui, running: bool, act: &mut BarActions) {
+        if ui.add(IconButton::new(Icon::Close, "Clear")).on_hover_text("Forget all captured packets").clicked() {
+            act.clear = true;
+        }
+        ui.add_enabled_ui(!self.filtered.is_empty(), |ui| {
+            ui.menu_button("Export ▾", |ui| {
+                for (kind, label) in [
+                    (ExportKind::Pcap, "Shown packets as .pcap…  (Ctrl+S)"),
+                    (ExportKind::PacketsCsv, "Shown packets as CSV…"),
+                    (ExportKind::PacketsJson, "Shown packets as JSON (with layers)…"),
+                    (ExportKind::StreamsCsv, "Shown streams as CSV…"),
+                    (ExportKind::Har, "HTTP in the shown streams as HAR…"),
+                ] {
+                    if ui.button(label).clicked() {
+                        act.export = Some(kind);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if !self.recent.is_empty() {
+            ui.add_enabled_ui(!running, |ui| {
+                ui.menu_button("Recent ▾", |ui| {
+                    for path in &self.recent {
+                        let name = std::path::Path::new(path).file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned());
+                        if ui.button(name).on_hover_text(path).clicked() {
+                            act.open_recent = Some(path.clone());
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Clear this list").clicked() {
+                        self.recent.clear();
+                        ui.close();
+                    }
+                });
+            });
+        }
+        if ui
+            .add_enabled(!running, IconButton::new(Icon::Import, "Import…"))
+            .on_hover_text("Open a .pcap / .pcapng capture file (Ctrl+O, or drop a file on the window)")
+            .clicked()
+        {
+            act.open_file = true;
+        }
+        ui.add_space(8.0);
+        if running {
+            let b = IconButton::new(Icon::Stop, RichText::new("Stop").strong().color(Color32::WHITE)).fill(with_alpha(theme::BAD, 210));
+            if ui.add(b).on_hover_text("Stop capturing (Ctrl+E)").clicked() {
+                act.stop = true;
+            }
+        } else {
+            let b = IconButton::new(Icon::Play, RichText::new("Start").strong().color(Color32::from_rgb(4, 20, 14))).fill(theme::GOOD);
+            if ui.add(b).on_hover_text("Start capturing on this interface (Ctrl+E)").clicked() {
+                act.start = true;
+            }
+        }
+    }
+
     fn toolbar(&mut self, root: &mut egui::Ui) {
         let frame = egui::Frame::side_top_panel(root.style()).inner_margin(egui::Margin::symmetric(12, 8));
         egui::Panel::top("toolbar").frame(frame).show(root, |ui| {
             let running = self.capture.is_some();
-            let mut refresh = false;
-            let mut start = false;
-            let mut stop = false;
-            let mut clear = false;
-            let mut elevate = false;
-            let mut open_file = false;
             let mut open_popup: Option<FilterKind> = None;
             let mut clear_display = false;
             let mut clear_capture = false;
-            let mut export: Option<ExportKind> = None;
-            let mut open_recent: Option<String> = None;
 
             // ── CAPTURE: where packets come from ──
+            // The buttons go on a row of their own when the source controls and they don't fit side by side.
+            let mut act = BarActions::default();
+            let full = ui.available_width() - 90.0;
+            let two_rows = full < self.capture_buttons_w + self.source_min_w() + 16.0;
             ui.horizontal(|ui| {
                 section_label(ui, "CAPTURE");
                 ui.add_space(6.0);
+                if two_rows {
+                    let room = ui.available_width();
+                    ui.add_enabled_ui(!running, |ui| self.capture_source(ui, room, &mut act));
+                    return;
+                }
                 // Buttons on the right first, so the source controls can use the rest.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(IconButton::new(Icon::Close, "Clear")).on_hover_text("Forget all captured packets").clicked() {
-                        clear = true;
-                    }
-                    ui.add_enabled_ui(!self.filtered.is_empty(), |ui| {
-                        ui.menu_button("Export ▾", |ui| {
-                            for (kind, label) in [
-                                (ExportKind::Pcap, "Shown packets as .pcap…  (Ctrl+S)"),
-                                (ExportKind::PacketsCsv, "Shown packets as CSV…"),
-                                (ExportKind::PacketsJson, "Shown packets as JSON (with layers)…"),
-                                (ExportKind::StreamsCsv, "Shown streams as CSV…"),
-                                (ExportKind::Har, "HTTP in the shown streams as HAR…"),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    export = Some(kind);
-                                    ui.close();
-                                }
-                            }
-                        });
-                    });
-                    if !self.recent.is_empty() {
-                        ui.add_enabled_ui(!running, |ui| {
-                            ui.menu_button("Recent ▾", |ui| {
-                                for path in &self.recent {
-                                    let name = std::path::Path::new(path).file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned());
-                                    if ui.button(name).on_hover_text(path).clicked() {
-                                        open_recent = Some(path.clone());
-                                        ui.close();
-                                    }
-                                }
-                                ui.separator();
-                                if ui.button("Clear this list").clicked() {
-                                    self.recent.clear();
-                                    ui.close();
-                                }
-                            });
-                        });
-                    }
-                    if ui
-                        .add_enabled(!running, IconButton::new(Icon::Import, "Import…"))
-                        .on_hover_text("Open a .pcap / .pcapng capture file (Ctrl+O, or drop a file on the window)")
-                        .clicked()
-                    {
-                        open_file = true;
-                    }
+                    let right_edge = ui.max_rect().right();
+                    self.capture_buttons(ui, running, &mut act);
+                    self.capture_buttons_w = right_edge - ui.min_rect().left();
                     ui.add_space(8.0);
-                    if running {
-                        let b = IconButton::new(Icon::Stop, RichText::new("Stop").strong().color(Color32::WHITE)).fill(with_alpha(theme::BAD, 210));
-                        if ui.add(b).on_hover_text("Stop capturing (Ctrl+E)").clicked() {
-                            stop = true;
-                        }
-                    } else {
-                        let b = IconButton::new(Icon::Play, RichText::new("Start").strong().color(Color32::from_rgb(4, 20, 14))).fill(theme::GOOD);
-                        if ui.add(b).on_hover_text("Start capturing on this interface (Ctrl+E)").clicked() {
-                            start = true;
-                        }
-                    }
-                    ui.add_space(8.0);
+                    // Where the buttons on the right begin: the source controls end before it.
+                    let right_start = ui.min_rect().left();
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add_enabled_ui(!running, |ui| {
-                            {
-                                let reserve = if self.elevated { 140.0 } else { 270.0 };
-                                let w = (ui.available_width() - reserve).clamp(140.0, 560.0);
-                                let sel = self
-                                    .devices
-                                    .get(self.selected_device)
-                                    .map(|d| d.label())
-                                    .unwrap_or_else(|| "(no interfaces found)".into());
-                                egui::ComboBox::from_id_salt("device").width(w).selected_text(sel).show_ui(ui, |ui| {
-                                    for (i, d) in self.devices.iter().enumerate() {
-                                        ui.selectable_value(&mut self.selected_device, i, d.label()).on_hover_text(&d.name);
-                                    }
-                                });
-                                if ui.add(IconButton::new(Icon::Refresh, "")).on_hover_text("Refresh the interface list").clicked() {
-                                    refresh = true;
-                                }
-                                ui.checkbox(&mut self.promisc, "Promiscuous")
-                                    .on_hover_text("Also capture packets addressed to other machines on the network");
-                                sticky_menu(ui, "Options ▾", |ui| {
-                                    ui.label(RichText::new("Keep in memory").strong());
-                                    for (n, label) in [
-                                        (0u64, "Unlimited"),
-                                        (100_000, "100,000 packets"),
-                                        (500_000, "500,000 packets"),
-                                        (1_000_000, "1,000,000 packets"),
-                                        (5_000_000, "5,000,000 packets"),
-                                    ] {
-                                        ui.radio_value(&mut self.max_packets, n, label);
-                                    }
-                                    ui.label(RichText::new("When the limit is reached, or the computer runs low on memory, the oldest half is dropped.").small().color(theme::WEAK));
-                                    ui.separator();
-                                    let mut save = self.autosave_dir.is_some();
-                                    if ui.checkbox(&mut save, "Save dropped packets to a folder (.pcap)").changed() {
-                                        self.autosave_dir = if save {
-                                            rfd::FileDialog::new().set_title("Folder for older packets").pick_folder().map(|d| d.display().to_string())
-                                        } else {
-                                            None
-                                        };
-                                        ui.close();
-                                    }
-                                    if let Some(d) = &self.autosave_dir {
-                                        ui.label(RichText::new(d.as_str()).small().color(theme::WEAK));
-                                    }
-                                });
-                                if !self.elevated
-                                    && ui
-                                        .button("🛡 Run as admin")
-                                        .on_hover_text(
-                                            "Restart with Administrator rights (needed for live capture unless the capture driver \
-                                             allows normal users). Start does this automatically when it's needed.",
-                                        )
-                                        .clicked()
-                                {
-                                    elevate = true;
-                                }
-                            }
-                        });
+                        let room = (right_start - ui.cursor().min.x).max(0.0);
+                        ui.add_enabled_ui(!running, |ui| self.capture_source(ui, room, &mut act));
                     });
                 });
             });
+            if two_rows {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let right_edge = ui.max_rect().right();
+                        self.capture_buttons(ui, running, &mut act);
+                        self.capture_buttons_w = right_edge - ui.min_rect().left();
+                    });
+                });
+            }
+            let BarActions { refresh, start, stop, clear, elevate, open_file, export, open_recent } = act;
 
             // ── FILTERS: what gets captured, and what is shown ──
             ui.add_space(2.0);
@@ -2049,6 +2122,7 @@ impl PacketariumApp {
             let mut choose_keylog = false;
             let mut setup_keylog = false;
             let mut forget_keylog = false;
+            let mut empty_keylog = false;
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let pk = format!("Packets   {} / {}", self.filtered.len(), self.packets.len());
@@ -2091,7 +2165,12 @@ impl PacketariumApp {
                             choose_keylog = true;
                             ui.close();
                         }
+                        // Not needed while browsers already log to our key file (the footer says so).
+                        let browsers_logging = self.keylog.as_ref().is_some_and(|k| {
+                            Self::browser_keylog_path().is_some_and(|p| p.display().to_string() == k.path)
+                        });
                         if cfg!(windows)
+                            && !browsers_logging
                             && ui
                                 .button("Make browsers log their keys (your user)…")
                                 .on_hover_text("Sets SSLKEYLOGFILE for your user and loads that file. Restart the browser afterwards.")
@@ -2106,6 +2185,19 @@ impl PacketariumApp {
                                     .small()
                                     .color(theme::WEAK),
                             );
+                        }
+                        if let Some(k) = self.keylog.as_ref().filter(|k| k.keys.len() > 0) {
+                            if ui
+                                .button(format!("Clear the {} logged keys", k.keys.len()))
+                                .on_hover_text(
+                                    "Empties the key file; the browser keeps adding keys for new connections. \
+                                     Conversations already decrypted stay decrypted; others captured before this can't be decrypted any more.",
+                                )
+                                .clicked()
+                            {
+                                empty_keylog = true;
+                                ui.close();
+                            }
                         }
                         if self.keylog.is_some() && ui.button("Stop decrypting").clicked() {
                             forget_keylog = true;
@@ -2172,6 +2264,9 @@ impl PacketariumApp {
             }
             if setup_keylog {
                 self.setup_browser_keylog(ui.ctx());
+            }
+            if empty_keylog {
+                self.empty_keylog();
             }
             if forget_keylog {
                 self.stop_decrypting(ui.ctx());
@@ -2740,7 +2835,16 @@ impl PacketariumApp {
                         for (hi, (ip, b, n)) in st.hosts.iter().enumerate() {
                             let name = self.names_for(Some(*ip));
                             let label = if name.is_empty() { ip.to_string() } else { format!("{name}  ({ip})") };
-                            let r = bar_row(ui, &label, *b as f32 / max as f32, &format!("{} · {n} pkts", human_bytes(*b)), theme::ACCENT2);
+                            // The sparkline sits 200–290 points from the right end, when there's room for it.
+                            let spark = st.host_series.get(hi).is_some() && ui.available_width() - 290.0 > 160.0;
+                            let r = bar_row_keep(
+                                ui,
+                                &label,
+                                *b as f32 / max as f32,
+                                &format!("{} · {n} pkts", human_bytes(*b)),
+                                theme::ACCENT2,
+                                if spark { 298.0 } else { 0.0 },
+                            );
                             if let Some(series) = st.host_series.get(hi) {
                                 let area = Rect::from_min_size(
                                     pos2(r.rect.right() - 290.0, r.rect.top() + 3.0),
@@ -3429,186 +3533,205 @@ impl PacketariumApp {
             self.packet_scroll.user_until = ui.input(|i| i.time) + 0.6;
         }
         let mut jumped = false;
-        let out = ui.push_id("packet_table", |ui| {
-            ui.style_mut().interaction.selectable_labels = false;
-            // Shown columns in their fixed order; the program column only once programs are known.
-            let cols: Vec<Col> = Col::ALL
-                .into_iter()
-                .filter(|c| *c == Col::Info || self.columns.contains(c))
-                .filter(|c| *c != Col::Process || self.any_process)
-                .collect();
-            // Column that paints a coloured row's background (clipped columns can't paint past their cell).
-            let band_col = cols.iter().position(|c| !matches!(c, Col::Source | Col::Destination | Col::Process | Col::Info));
-            let mut table = TableBuilder::new(ui)
-                .striped(true)
-                .resizable(true)
-                .sense(egui::Sense::click())
-                .stick_to_bottom(self.autoscroll)
-                .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
-            for c in &cols {
-                table = table.column(c.column(self.time_fmt));
-            }
-            if let Some(row) = self.scroll_packet_row.take() {
-                table = table.scroll_to_row(row, Some(egui::Align::Center));
-                jumped = true;
-            } else if self.autoscroll && self.packet_scroll.offset < self.packet_scroll.max - 1.0 {
-                // Following but not at the end (just switched back on, or packets
-                // arrived faster than the list caught up): go to the end.
-                table = table.vertical_scroll_offset(self.packet_scroll.max);
-            }
-            table
-                .min_scrolled_height(0.0)
-                .header(22.0, |mut h| {
+        // On a narrow window the table scrolls sideways instead of cutting off its last columns.
+        let shown =
+            Col::ALL.into_iter().filter(|c| *c == Col::Info || self.columns.contains(c)).filter(|c| *c != Col::Process || self.any_process);
+        let (n, needed) = shown.fold((0.0, 0.0), |(n, w), c| (n + 1.0, w + c.start_width(self.time_fmt)));
+        let table_w = ui.available_width().max(needed + n * ui.spacing().item_spacing.x);
+        let out = egui::ScrollArea::horizontal()
+            .id_salt("packet_hscroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(table_w);
+                ui.push_id("packet_table", |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    // Shown columns in their fixed order; the program column only once programs are known.
+                    let cols: Vec<Col> = Col::ALL
+                        .into_iter()
+                        .filter(|c| *c == Col::Info || self.columns.contains(c))
+                        .filter(|c| *c != Col::Process || self.any_process)
+                        .collect();
+                    // Column that paints a coloured row's background (clipped columns can't paint past their cell).
+                    let band_col = cols.iter().position(|c| !matches!(c, Col::Source | Col::Destination | Col::Process | Col::Info));
+                    let mut table = TableBuilder::new(ui)
+                        .striped(true)
+                        .resizable(true)
+                        .sense(egui::Sense::click())
+                        .stick_to_bottom(self.autoscroll)
+                        .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
                     for c in &cols {
-                        let title = if *c == Col::Time { self.time_fmt.header() } else { c.title() };
-                        h.col(|ui| {
-                            ui.label(RichText::new(title).strong().color(theme::ACCENT));
-                        });
+                        table = table.column(c.column(self.time_fmt));
                     }
-                })
-                .body(|body| {
-                    body.rows(20.0, self.filtered.len(), |mut row| {
-                        let idx = self.filtered[row.index()];
-                        let p = &self.packets[idx];
-                        let selected = self.selected_packet == Some(idx);
-                        row.set_selected(selected);
-                        let prev_ts = row.index().checked_sub(1).map(|r| self.packets[self.filtered[r]].ts);
-                        // The selection colour wins over colouring rules.
-                        let tint = if selected { None } else { self.row_color(p) };
-                        for (ci, c) in cols.iter().enumerate() {
-                            row.col(|ui| {
-                                if let Some(t) = tint {
-                                    let half = 0.5 * ui.spacing().item_spacing;
-                                    let cell = ui.max_rect().expand2(half);
-                                    // One band across the whole row, painted from the first column that
-                                    // isn't clipped (so it can reach the other cells), else per cell.
-                                    let rect = match band_col {
-                                        Some(b) if b == ci => Some(Rect::from_x_y_ranges(ui.clip_rect().x_range(), cell.y_range())),
-                                        Some(_) => None,
-                                        None => Some(cell),
-                                    };
-                                    if let Some(rect) = rect {
-                                        ui.painter().rect_filled(rect, CornerRadius::ZERO, with_alpha(t, 46));
-                                    }
+                    if let Some(row) = self.scroll_packet_row.take() {
+                        table = table.scroll_to_row(row, Some(egui::Align::Center));
+                        jumped = true;
+                    } else if self.autoscroll && self.packet_scroll.offset < self.packet_scroll.max - 1.0 {
+                        // Following but not at the end (just switched back on, or packets
+                        // arrived faster than the list caught up): go to the end.
+                        table = table.vertical_scroll_offset(self.packet_scroll.max);
+                    }
+                    table
+                        .min_scrolled_height(0.0)
+                        .header(22.0, |mut h| {
+                            for c in &cols {
+                                let title = if *c == Col::Time { self.time_fmt.header() } else { c.title() };
+                                h.col(|ui| {
+                                    ui.label(RichText::new(title).strong().color(theme::ACCENT));
+                                });
+                            }
+                        })
+                        .body(|body| {
+                            body.rows(20.0, self.filtered.len(), |mut row| {
+                                let idx = self.filtered[row.index()];
+                                let p = &self.packets[idx];
+                                let selected = self.selected_packet == Some(idx);
+                                row.set_selected(selected);
+                                let prev_ts = row.index().checked_sub(1).map(|r| self.packets[self.filtered[r]].ts);
+                                // The selection colour wins over colouring rules.
+                                let tint = if selected { None } else { self.row_color(p) };
+                                for (ci, c) in cols.iter().enumerate() {
+                                    row.col(|ui| {
+                                        if let Some(t) = tint {
+                                            let half = 0.5 * ui.spacing().item_spacing;
+                                            let cell = ui.max_rect().expand2(half);
+                                            // One band across the whole row, painted from the first column that
+                                            // isn't clipped (so it can reach the other cells), else per cell.
+                                            let rect = match band_col {
+                                                Some(b) if b == ci => Some(Rect::from_x_y_ranges(ui.clip_rect().x_range(), cell.y_range())),
+                                                Some(_) => None,
+                                                None => Some(cell),
+                                            };
+                                            if let Some(rect) = rect {
+                                                ui.painter().rect_filled(rect, CornerRadius::ZERO, with_alpha(t, 46));
+                                            }
+                                        }
+                                        match c {
+                                            Col::No => {
+                                                ui.label(RichText::new((idx + 1).to_string()).color(theme::WEAK));
+                                            }
+                                            Col::Time => {
+                                                ui.label(match self.time_fmt {
+                                                    TimeFmt::Relative => format!("{:.6}", self.rel_time(p.ts)),
+                                                    TimeFmt::Delta => format!("{:.6}", prev_ts.map_or(0.0, |t| p.ts - t)),
+                                                    TimeFmt::Clock => clock::time_of_day(p.ts),
+                                                    TimeFmt::Date => clock::date_time(p.ts),
+                                                    TimeFmt::Epoch => format!("{:.6}", p.ts),
+                                                });
+                                            }
+                                            Col::Source | Col::Destination => {
+                                                let (text, ip) = if *c == Col::Source {
+                                                    (p.src_endpoint(), p.src_ip)
+                                                } else {
+                                                    (p.dst_endpoint(), p.dst_ip)
+                                                };
+                                                let r = ui.add(egui::Label::new(text).truncate());
+                                                let n = self.names_for(ip);
+                                                if !n.is_empty() {
+                                                    r.on_hover_text(n);
+                                                }
+                                            }
+                                            Col::Protocol => {
+                                                let tp = p.top_proto();
+                                                ui.label(RichText::new(tp.to_ascii_uppercase()).color(theme::proto_color(tp)).strong());
+                                            }
+                                            Col::Length => {
+                                                ui.label(p.wire_len.to_string());
+                                            }
+                                            Col::Process => {
+                                                if let Some(n) = &p.process {
+                                                    ui.add(egui::Label::new(RichText::new(n.to_string()).color(theme::ACCENT2)).truncate());
+                                                }
+                                            }
+                                            Col::Info => {
+                                                let col = if p.tcp_note.is_some_and(crate::filter::is_problem) {
+                                                    theme::WARN
+                                                } else {
+                                                    theme::TEXT
+                                                };
+                                                ui.add(egui::Label::new(RichText::new(&p.info).color(col)).truncate());
+                                            }
+                                        }
+                                    });
                                 }
-                                match c {
-                                    Col::No => {
-                                        ui.label(RichText::new((idx + 1).to_string()).color(theme::WEAK));
-                                    }
-                                    Col::Time => {
-                                        ui.label(match self.time_fmt {
-                                            TimeFmt::Relative => format!("{:.6}", self.rel_time(p.ts)),
-                                            TimeFmt::Delta => format!("{:.6}", prev_ts.map_or(0.0, |t| p.ts - t)),
-                                            TimeFmt::Clock => clock::time_of_day(p.ts),
-                                            TimeFmt::Date => clock::date_time(p.ts),
-                                            TimeFmt::Epoch => format!("{:.6}", p.ts),
-                                        });
-                                    }
-                                    Col::Source | Col::Destination => {
-                                        let (text, ip) =
-                                            if *c == Col::Source { (p.src_endpoint(), p.src_ip) } else { (p.dst_endpoint(), p.dst_ip) };
-                                        let r = ui.add(egui::Label::new(text).truncate());
-                                        let n = self.names_for(ip);
-                                        if !n.is_empty() {
-                                            r.on_hover_text(n);
+                                let resp = row.response();
+                                if resp.clicked() {
+                                    clicked = Some(idx);
+                                }
+                                if resp.double_clicked() {
+                                    double = Some(idx);
+                                }
+                                resp.context_menu(|ui| {
+                                    ui.label(RichText::new(format!("Packet #{}", idx + 1)).color(theme::WEAK));
+                                    if let Some(ip) = p.src_ip {
+                                        if ui.button(format!("Filter: host {ip}  (source)")).clicked() {
+                                            new_filter = Some(format!("host == {ip}"));
+                                            ui.close();
                                         }
                                     }
-                                    Col::Protocol => {
-                                        let tp = p.top_proto();
-                                        ui.label(RichText::new(tp.to_ascii_uppercase()).color(theme::proto_color(tp)).strong());
-                                    }
-                                    Col::Length => {
-                                        ui.label(p.wire_len.to_string());
-                                    }
-                                    Col::Process => {
-                                        if let Some(n) = &p.process {
-                                            ui.add(egui::Label::new(RichText::new(n.to_string()).color(theme::ACCENT2)).truncate());
+                                    if let Some(ip) = p.dst_ip {
+                                        if ui.button(format!("Filter: host {ip}  (destination)")).clicked() {
+                                            new_filter = Some(format!("host == {ip}"));
+                                            ui.close();
                                         }
                                     }
-                                    Col::Info => {
-                                        let col = if p.tcp_note.is_some_and(crate::filter::is_problem) { theme::WARN } else { theme::TEXT };
-                                        ui.add(egui::Label::new(RichText::new(&p.info).color(col)).truncate());
+                                    if let Some(sid) = p.stream_id {
+                                        if ui.button(format!("Filter: this conversation (stream == {sid})")).clicked() {
+                                            new_filter = Some(format!("stream == {sid}"));
+                                            ui.close();
+                                        }
                                     }
-                                }
-                            });
-                        }
-                        let resp = row.response();
-                        if resp.clicked() {
-                            clicked = Some(idx);
-                        }
-                        if resp.double_clicked() {
-                            double = Some(idx);
-                        }
-                        resp.context_menu(|ui| {
-                            ui.label(RichText::new(format!("Packet #{}", idx + 1)).color(theme::WEAK));
-                            if let Some(ip) = p.src_ip {
-                                if ui.button(format!("Filter: host {ip}  (source)")).clicked() {
-                                    new_filter = Some(format!("host == {ip}"));
-                                    ui.close();
-                                }
-                            }
-                            if let Some(ip) = p.dst_ip {
-                                if ui.button(format!("Filter: host {ip}  (destination)")).clicked() {
-                                    new_filter = Some(format!("host == {ip}"));
-                                    ui.close();
-                                }
-                            }
-                            if let Some(sid) = p.stream_id {
-                                if ui.button(format!("Filter: this conversation (stream == {sid})")).clicked() {
-                                    new_filter = Some(format!("stream == {sid}"));
-                                    ui.close();
-                                }
-                            }
-                            if let Some(port) = p.dst_port {
-                                if ui.button(format!("Filter: port {port}")).clicked() {
-                                    new_filter = Some(format!("port == {port}"));
-                                    ui.close();
-                                }
-                            }
-                            if ui.button(format!("Filter: {}", p.top_proto())).clicked() {
-                                new_filter = Some(p.top_proto().to_string());
-                                ui.close();
-                            }
-                            if let Some(n) = &p.process {
-                                if ui.button(format!("Filter: program {n}")).clicked() {
-                                    new_filter = Some(format!("process == \"{n}\""));
-                                    ui.close();
-                                }
-                            }
-                            if let Some(ip) = p.src_ip {
-                                if ui.button(format!("Hide host {ip}")).clicked() {
-                                    new_filter = Some(format!("host != {ip}"));
-                                    ui.close();
-                                }
-                            }
-                            ui.separator();
-                            if ui.button("Copy summary").clicked() {
-                                copy = Some(format!("{} → {}  {}  {}", p.src_endpoint(), p.dst_endpoint(), p.top_proto(), p.info));
-                                ui.close();
-                            }
-                            let payload = p.payload();
-                            if !payload.is_empty() {
-                                if ui.button(format!("Copy payload as hex ({} bytes)", payload.len())).clicked() {
-                                    copy = Some(payload.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
-                                    ui.close();
-                                }
-                                if ui.button("Copy payload as text").clicked() {
-                                    copy = Some(String::from_utf8_lossy(payload).into_owned());
-                                    ui.close();
-                                }
-                            }
-                            ui.menu_button("Copy address", |ui| {
-                                for ep in [p.src_endpoint(), p.dst_endpoint()] {
-                                    if ui.button(&ep).clicked() {
-                                        copy = Some(ep.clone());
+                                    if let Some(port) = p.dst_port {
+                                        if ui.button(format!("Filter: port {port}")).clicked() {
+                                            new_filter = Some(format!("port == {port}"));
+                                            ui.close();
+                                        }
+                                    }
+                                    if ui.button(format!("Filter: {}", p.top_proto())).clicked() {
+                                        new_filter = Some(p.top_proto().to_string());
                                         ui.close();
                                     }
-                                }
+                                    if let Some(n) = &p.process {
+                                        if ui.button(format!("Filter: program {n}")).clicked() {
+                                            new_filter = Some(format!("process == \"{n}\""));
+                                            ui.close();
+                                        }
+                                    }
+                                    if let Some(ip) = p.src_ip {
+                                        if ui.button(format!("Hide host {ip}")).clicked() {
+                                            new_filter = Some(format!("host != {ip}"));
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.button("Copy summary").clicked() {
+                                        copy = Some(format!("{} → {}  {}  {}", p.src_endpoint(), p.dst_endpoint(), p.top_proto(), p.info));
+                                        ui.close();
+                                    }
+                                    let payload = p.payload();
+                                    if !payload.is_empty() {
+                                        if ui.button(format!("Copy payload as hex ({} bytes)", payload.len())).clicked() {
+                                            copy = Some(payload.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+                                            ui.close();
+                                        }
+                                        if ui.button("Copy payload as text").clicked() {
+                                            copy = Some(String::from_utf8_lossy(payload).into_owned());
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.menu_button("Copy address", |ui| {
+                                        for ep in [p.src_endpoint(), p.dst_endpoint()] {
+                                            if ui.button(&ep).clicked() {
+                                                copy = Some(ep.clone());
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                });
                             });
-                        });
-                    });
+                        })
                 })
-        });
+            })
+            .inner;
         self.track_packet_scroll(ui, out.inner, jumped);
         // Buttons over the list's bottom-right corner: to the newest packet, and to the first
         // (above the other when both show). Both stay hidden while a jump is under way, so
@@ -3830,7 +3953,7 @@ impl PacketariumApp {
                                 mono(ui, &cache.text);
                             }
                         } else {
-                            show_sections(ui, &cache.decoded, "pkt", &mut self.json_as_text);
+                            show_sections(ui, &cache.decoded, "pkt", &mut self.json_as_text, None);
                         }
                     }
                     _ => {
@@ -3855,125 +3978,136 @@ impl PacketariumApp {
     // ───────────────────────────── UI: streams ─────────────────────────────
 
     fn streams_view(&mut self, root: &mut egui::Ui) {
-        let height = root.ctx().content_rect().height() * 0.58;
-        egui::Panel::bottom("stream_detail").resizable(true).default_size(height).min_size(160.0).show(root, |ui| self.stream_detail(ui));
+        let full = root.ctx().content_rect().height();
+        // The conversation list above always keeps a few rows.
+        egui::Panel::bottom("stream_detail")
+            .resizable(true)
+            .default_size(full * 0.58)
+            .size_range(160.0..=(full - 260.0).max(160.0))
+            .show(root, |ui| self.stream_detail(ui));
         egui::CentralPanel::default().show(root, |ui| self.stream_table(ui));
     }
 
     fn stream_table(&mut self, ui: &mut egui::Ui) {
         let mut clicked = None;
         let mut new_filter: Option<String> = None;
-        ui.push_id("stream_table", |ui| {
-            ui.style_mut().interaction.selectable_labels = false;
-            let mut table = TableBuilder::new(ui);
-            if let Some(row) = self.scroll_stream_row.take() {
-                table = table.scroll_to_row(row, Some(egui::Align::Center));
-            }
-            table
-                .striped(true)
-                .resizable(true)
-                .sense(egui::Sense::click())
-                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .column(Column::initial(50.0).at_least(30.0))
-                .column(Column::initial(50.0).at_least(40.0))
-                .column(Column::initial(55.0).at_least(40.0))
-                .column(Column::initial(200.0).at_least(80.0).clip(true))
-                .column(Column::initial(200.0).at_least(80.0).clip(true))
-                .column(Column::initial(200.0).at_least(60.0).clip(true))
-                .column(Column::initial(110.0).at_least(40.0).clip(true))
-                .column(Column::initial(65.0).at_least(40.0))
-                .column(Column::initial(160.0).at_least(60.0))
-                .column(Column::initial(75.0).at_least(40.0))
-                .column(Column::remainder())
-                .min_scrolled_height(0.0)
-                .header(22.0, |mut h| {
-                    for t in [
-                        "#",
-                        "Proto",
-                        "App",
-                        "Client",
-                        "Server",
-                        "Server name",
-                        "Program",
-                        "Packets",
-                        "Bytes  C→S / S→C",
-                        "Duration",
-                        "State",
-                    ] {
-                        h.col(|ui| {
-                            ui.label(RichText::new(t).strong().color(theme::ACCENT));
-                        });
-                    }
-                })
-                .body(|body| {
-                    body.rows(20.0, self.visible_streams.len(), |mut row| {
-                        let sid = self.visible_streams[row.index()];
-                        let s = &self.streams.streams[sid];
-                        row.set_selected(self.selected_stream == Some(sid));
-                        row.col(|ui| {
-                            ui.label(RichText::new(sid.to_string()).color(theme::WEAK));
-                        });
-                        row.col(|ui| {
-                            ui.label(s.proto_name());
-                        });
-                        row.col(|ui| {
-                            let app = s.app.unwrap_or("");
-                            ui.label(RichText::new(app.to_ascii_uppercase()).color(theme::proto_color(app)).strong());
-                        });
-                        row.col(|ui| {
-                            ui.add(egui::Label::new(RichText::new(s.client_label()).color(theme::CLIENT)).truncate());
-                        });
-                        row.col(|ui| {
-                            ui.add(egui::Label::new(RichText::new(s.server_label()).color(theme::SERVER)).truncate());
-                        });
-                        row.col(|ui| {
-                            ui.add(egui::Label::new(self.names_for(Some(s.server.0))).truncate());
-                        });
-                        row.col(|ui| {
-                            if let Some(n) = &s.process {
-                                ui.add(egui::Label::new(RichText::new(n.to_string()).color(theme::ACCENT2)).truncate());
-                            }
-                        });
-                        row.col(|ui| {
-                            ui.label(s.packets.len().to_string());
-                        });
-                        row.col(|ui| {
-                            ui.label(format!("{} / {}", human_bytes(s.bytes_client), human_bytes(s.bytes_server)));
-                        });
-                        row.col(|ui| {
-                            ui.label(format!("{:.2}s", s.duration()));
-                        });
-                        row.col(|ui| {
-                            let st = s.state();
-                            ui.label(RichText::new(st).color(if st == "open" { theme::GOOD } else { theme::WEAK }));
-                            let problems = s.health.problems();
-                            if problems > 0 {
-                                ui.label(
-                                    RichText::new(format!("· {problems} issue{}", if problems == 1 { "" } else { "s" })).color(theme::WARN),
-                                )
-                                .on_hover_text("Retransmissions, resets, zero windows or missing data; see the stream details");
-                            }
-                        });
-                        let resp = row.response();
-                        if resp.clicked() {
-                            clicked = Some(sid);
+        // On a narrow window the table scrolls sideways instead of cutting off its last columns.
+        let table_w = ui.available_width().max(1325.0 + 11.0 * ui.spacing().item_spacing.x);
+        egui::ScrollArea::horizontal().id_salt("stream_hscroll").auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_width(table_w);
+            ui.push_id("stream_table", |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                let mut table = TableBuilder::new(ui);
+                if let Some(row) = self.scroll_stream_row.take() {
+                    table = table.scroll_to_row(row, Some(egui::Align::Center));
+                }
+                table
+                    .striped(true)
+                    .resizable(true)
+                    .sense(egui::Sense::click())
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(Column::initial(50.0).at_least(30.0))
+                    .column(Column::initial(50.0).at_least(40.0))
+                    .column(Column::initial(55.0).at_least(40.0))
+                    .column(Column::initial(200.0).at_least(80.0).clip(true))
+                    .column(Column::initial(200.0).at_least(80.0).clip(true))
+                    .column(Column::initial(200.0).at_least(60.0).clip(true))
+                    .column(Column::initial(110.0).at_least(40.0).clip(true))
+                    .column(Column::initial(65.0).at_least(40.0))
+                    .column(Column::initial(160.0).at_least(60.0))
+                    .column(Column::initial(75.0).at_least(40.0))
+                    .column(Column::remainder().at_least(160.0))
+                    .min_scrolled_height(0.0)
+                    .header(22.0, |mut h| {
+                        for t in [
+                            "#",
+                            "Proto",
+                            "App",
+                            "Client",
+                            "Server",
+                            "Server name",
+                            "Program",
+                            "Packets",
+                            "Bytes  C→S / S→C",
+                            "Duration",
+                            "State",
+                        ] {
+                            h.col(|ui| {
+                                ui.label(RichText::new(t).strong().color(theme::ACCENT));
+                            });
                         }
-                        resp.context_menu(|ui| {
-                            if ui.button(format!("Filter: this stream (stream == {sid})")).clicked() {
-                                new_filter = Some(format!("stream == {sid}"));
-                                ui.close();
+                    })
+                    .body(|body| {
+                        body.rows(20.0, self.visible_streams.len(), |mut row| {
+                            let sid = self.visible_streams[row.index()];
+                            let s = &self.streams.streams[sid];
+                            row.set_selected(self.selected_stream == Some(sid));
+                            row.col(|ui| {
+                                ui.label(RichText::new(sid.to_string()).color(theme::WEAK));
+                            });
+                            row.col(|ui| {
+                                ui.label(s.proto_name());
+                            });
+                            row.col(|ui| {
+                                let app = s.app.unwrap_or("");
+                                ui.label(RichText::new(app.to_ascii_uppercase()).color(theme::proto_color(app)).strong());
+                            });
+                            row.col(|ui| {
+                                ui.add(egui::Label::new(RichText::new(s.client_label()).color(theme::CLIENT)).truncate());
+                            });
+                            row.col(|ui| {
+                                ui.add(egui::Label::new(RichText::new(s.server_label()).color(theme::SERVER)).truncate());
+                            });
+                            row.col(|ui| {
+                                ui.add(egui::Label::new(self.names_for(Some(s.server.0))).truncate());
+                            });
+                            row.col(|ui| {
+                                if let Some(n) = &s.process {
+                                    ui.add(egui::Label::new(RichText::new(n.to_string()).color(theme::ACCENT2)).truncate());
+                                }
+                            });
+                            row.col(|ui| {
+                                ui.label(s.packets.len().to_string());
+                            });
+                            row.col(|ui| {
+                                ui.label(format!("{} / {}", human_bytes(s.bytes_client), human_bytes(s.bytes_server)));
+                            });
+                            row.col(|ui| {
+                                ui.label(format!("{:.2}s", s.duration()));
+                            });
+                            row.col(|ui| {
+                                let st = s.state();
+                                ui.label(RichText::new(st).color(if st == "open" { theme::GOOD } else { theme::WEAK }));
+                                let problems = s.health.problems();
+                                if problems > 0 {
+                                    ui.label(
+                                        RichText::new(format!("· {problems} issue{}", if problems == 1 { "" } else { "s" }))
+                                            .color(theme::WARN),
+                                    )
+                                    .on_hover_text("Retransmissions, resets, zero windows or missing data; see the stream details");
+                                }
+                            });
+                            let resp = row.response();
+                            if resp.clicked() {
+                                clicked = Some(sid);
                             }
-                            if ui.button(format!("Filter: host {}", s.server.0)).clicked() {
-                                new_filter = Some(format!("host == {}", s.server.0));
-                                ui.close();
-                            }
-                            if ui.button(format!("Filter: port {}", s.server.1)).clicked() {
-                                new_filter = Some(format!("port == {}", s.server.1));
-                                ui.close();
-                            }
+                            resp.context_menu(|ui| {
+                                if ui.button(format!("Filter: this stream (stream == {sid})")).clicked() {
+                                    new_filter = Some(format!("stream == {sid}"));
+                                    ui.close();
+                                }
+                                if ui.button(format!("Filter: host {}", s.server.0)).clicked() {
+                                    new_filter = Some(format!("host == {}", s.server.0));
+                                    ui.close();
+                                }
+                                if ui.button(format!("Filter: port {}", s.server.1)).clicked() {
+                                    new_filter = Some(format!("port == {}", s.server.1));
+                                    ui.close();
+                                }
+                            });
                         });
                     });
-                });
+            })
         });
         if let Some(s) = clicked {
             self.select_stream(s);
@@ -4016,6 +4150,20 @@ impl PacketariumApp {
         self.decrypted.retain(|_, d| d.complete());
         if self.decrypted.len() != before {
             self.invalidate_stream_views();
+        }
+    }
+
+    /// Empty the key log file (it grows with every connection the browser makes).
+    fn empty_keylog(&mut self) {
+        let Some(k) = self.keylog.as_mut() else { return };
+        match std::fs::File::create(&k.path) {
+            Ok(_) => {
+                let n = k.keys.len();
+                k.modified = None;
+                self.reload_keylog();
+                self.status = Status::new(StatusKind::Done, format!("Cleared {n} logged keys"));
+            }
+            Err(e) => self.error = Some(format!("Couldn't clear the key file: {e}")),
         }
     }
 
@@ -4317,7 +4465,14 @@ impl PacketariumApp {
         if n == 0 {
             return;
         }
-        if self.tab == Tab::Streams {
+        if self.tab == Tab::Streams && self.stream_tab == StreamTab::Messages {
+            // In the Messages tab: on to the next message with a match.
+            if let Some(sid) = self.selected_stream.filter(|s| self.find.results.contains(s)) {
+                if self.step_message_match(sid, delta) {
+                    return;
+                }
+            }
+        } else if self.tab == Tab::Streams {
             if let Some(sid) = self.selected_stream.filter(|s| self.find.results.contains(s)) {
                 // Step on from a match already shown; matches found just now start at the first.
                 let shown = self.find.stream_hits.as_ref().is_some_and(|h| h.sid == sid);
@@ -4344,9 +4499,19 @@ impl PacketariumApp {
         self.find.current = Some(cur);
         let target = self.find.results[cur];
         if self.tab == Tab::Streams {
+            // Finding goes on in the tab you're in.
+            let tab = self.stream_tab;
             self.select_stream(target);
+            self.stream_tab = tab;
             self.scroll_stream_row = self.visible_streams.iter().position(|&s| s == target);
             self.ensure_decrypted(target);
+            if tab == StreamTab::Messages {
+                // From the first (or last) message, also when coming round to the same stream again.
+                self.selected_msg = None;
+                if self.step_message_match(target, delta) {
+                    return;
+                }
+            }
             self.ensure_stream_hits(target);
             match self.find.stream_hits.as_ref().map_or(0, |h| h.hits.len()) {
                 0 => self.find.hit_index = None,
@@ -4366,6 +4531,33 @@ impl PacketariumApp {
         }
     }
 
+    /// In the Messages tab, select the next (+1) or previous (-1) listed message
+    /// of stream `sid` with a Find match, after the selected one (or the first /
+    /// last when none is selected). False when there's none in that direction.
+    fn step_message_match(&mut self, sid: usize, delta: isize) -> bool {
+        self.ensure_msg_cache(sid);
+        self.ensure_msg_filtered();
+        let (Some(c), Some(pat)) = (self.msg_cache.as_ref(), self.find.pattern.as_ref()) else { return false };
+        let rows = &self.msg_filtered;
+        let current = self.selected_msg.and_then(|mi| rows.iter().position(|&r| r == mi));
+        let hit = |&row: &usize| pat.find(c.list.bytes(&c.list.messages[rows[row]])).is_some();
+        let next = if delta < 0 {
+            (0..current.unwrap_or(rows.len())).rev().find(hit)
+        } else {
+            (current.map_or(0, |r| r + 1)..rows.len()).find(hit)
+        };
+        let Some(row) = next else { return false };
+        let mi = rows[row];
+        let view = message_view(&c.list.messages[mi], c.list.bytes(&c.list.messages[mi]));
+        self.selected_msg = Some(mi);
+        self.scroll_msg_row = Some(row);
+        // JSON for JSON; otherwise the text, where the match can be read (Hex stays Hex).
+        if self.msg_tab != MsgTab::Hex {
+            self.msg_tab = if view == MsgTab::Json { MsgTab::Json } else { MsgTab::Text };
+        }
+        true
+    }
+
     /// Whether to scroll to the current stream match this frame (and ask for the next frame while one is left).
     fn take_scroll_frame(&mut self, ctx: &egui::Context) -> bool {
         if self.find.scroll_frames == 0 {
@@ -4382,7 +4574,8 @@ impl PacketariumApp {
     fn show_stream_hit(&mut self, i: usize) {
         self.find.hit_index = Some(i);
         self.find.scroll_frames = 2;
-        if matches!(self.stream_tab, StreamTab::Decoded | StreamTab::Messages) {
+        // The Messages tab shows the matching message instead (see `step_message_match`).
+        if self.stream_tab == StreamTab::Decoded {
             self.stream_tab = StreamTab::Conversation;
         }
     }
@@ -4600,7 +4793,8 @@ impl PacketariumApp {
                 });
             });
         }
-        ui.separator();
+        // Where the line under the tabs is: the Messages tab's dividing line starts there.
+        let line_y = ui.separator().rect.center().y;
 
         if let Some(f) = health_filter {
             self.set_filter(f);
@@ -4649,7 +4843,7 @@ impl PacketariumApp {
         }
 
         match self.stream_tab {
-            StreamTab::Messages => self.messages_view(ui, sid),
+            StreamTab::Messages => self.messages_view(ui, sid, line_y),
             StreamTab::Hex => {
                 self.ensure_hex_rows(sid);
                 let scroll = self.take_scroll_frame(ui.ctx());
@@ -4678,6 +4872,7 @@ impl PacketariumApp {
             StreamTab::Decoded => {
                 self.ensure_stream_cache(sid);
                 let cache = self.stream_cache.as_ref().expect("built above");
+                let hl = find_highlight(&self.find);
                 egui::ScrollArea::vertical().id_salt(("stream_scroll", sid, true)).auto_shrink([false, false]).show(ui, |ui| {
                     if cache.decoded.is_empty() {
                         ui.label(
@@ -4688,7 +4883,7 @@ impl PacketariumApp {
                             .color(theme::WEAK),
                         );
                     } else {
-                        show_sections(ui, &cache.decoded, "stream", &mut self.json_as_text);
+                        show_sections(ui, &cache.decoded, "stream", &mut self.json_as_text, hl);
                     }
                 });
             }
@@ -4777,10 +4972,17 @@ impl PacketariumApp {
         } else {
             let q = if self.msg_query.is_some() { String::new() } else { text.to_lowercase() };
             let type_q: Option<u32> = q.trim_start_matches("type").trim().parse().ok();
+            let needle = Pattern::new(search::Mode::Text, text, false).ok().filter(|_| !q.is_empty());
             self.msg_filtered = messages
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| q.is_empty() || type_q.is_some_and(|t| m.type_id == Some(t)) || m.preview.to_lowercase().contains(&q))
+                // The whole message is searched (decompressed, unmasked), not just the shortened preview.
+                .filter(|(_, m)| {
+                    q.is_empty()
+                        || type_q.is_some_and(|t| m.type_id == Some(t))
+                        || m.preview.to_lowercase().contains(&q)
+                        || needle.as_ref().is_some_and(|p| p.find(c.list.bytes(m)).is_some())
+                })
                 .map(|(i, _)| i)
                 .collect();
         }
@@ -4830,18 +5032,25 @@ impl PacketariumApp {
         }
     }
 
-    fn messages_view(&mut self, ui: &mut egui::Ui, sid: usize) {
+    /// The message list beside the selected message. `line_y`: the line above, which the dividing line joins.
+    fn messages_view(&mut self, ui: &mut egui::Ui, sid: usize, line_y: f32) {
         self.ensure_msg_cache(sid);
         self.ensure_msg_filtered();
         let first_ts = self.first_ts.unwrap_or(0.0);
-        let mut clicked: Option<(usize, bool)> = None;
+        let mut clicked: Option<(usize, MsgTab)> = None;
+        let scroll_row = self.scroll_msg_row.take();
         let mut search_changed = false;
         {
             let cache = self.msg_cache.as_ref().expect("built above");
             let list = &cache.list;
-            egui::Panel::left("msg_list").resizable(true).default_size((ui.available_width() * 0.5).max(320.0)).min_size(260.0).show(
-                ui,
-                |ui| {
+            // The message on the right always keeps room of its own.
+            let width = ui.available_width();
+            let panel = egui::Panel::left("msg_list")
+                .resizable(true)
+                .show_separator_line(false)
+                .default_size((width * 0.45).max(320.0))
+                .size_range(260.0..=(width - 300.0).max(260.0))
+                .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(format!("{} messages", list.messages.len())).strong());
                         if let Some(label) = &list.label {
@@ -4879,7 +5088,11 @@ impl PacketariumApp {
                     }
                     ui.push_id("msg_table", |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
-                        TableBuilder::new(ui)
+                        let mut table = TableBuilder::new(ui);
+                        if let Some(row) = scroll_row {
+                            table = table.scroll_to_row(row, Some(egui::Align::Center));
+                        }
+                        table
                             .striped(true)
                             .resizable(true)
                             .sense(egui::Sense::click())
@@ -4932,29 +5145,32 @@ impl PacketariumApp {
                                         ui.add(egui::Label::new(t).truncate());
                                     });
                                     if row.response().clicked() {
-                                        clicked = Some((mi, !m.json.is_empty()));
+                                        clicked = Some((mi, message_view(m, list.bytes(m))));
                                     }
                                 });
                             });
                     });
-                },
-            );
+                });
+            // The dividing line, from the line under the tabs down.
+            let r = panel.response.rect;
+            ui.painter().vline(r.right(), line_y.min(r.top())..=r.bottom(), ui.visuals().widgets.noninteractive.bg_stroke);
         }
         if search_changed {
             ui.ctx().request_repaint();
         }
-        if let Some((mi, has_json)) = clicked {
+        if let Some((mi, view)) = clicked {
             self.selected_msg = Some(mi);
-            if has_json {
-                self.msg_tab = MsgTab::Json;
-            } else if self.msg_tab == MsgTab::Json {
-                self.msg_tab = MsgTab::Strings;
+            // JSON when there's some; otherwise leave the JSON tab for the text or the strings.
+            if view == MsgTab::Json || self.msg_tab == MsgTab::Json {
+                self.msg_tab = view;
             }
         }
         egui::CentralPanel::default().show(ui, |ui| self.message_detail(ui, first_ts));
     }
 
     fn message_detail(&mut self, ui: &mut egui::Ui, first_ts: f64) {
+        // Keep everything inside the panel: a narrow panel must not grow taller (and push the conversation list away).
+        ui.set_max_width(ui.available_width());
         let Some(mi) = self.selected_msg else {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new("Select a message to see its JSON, strings, text and hex.").color(theme::WEAK));
@@ -4977,6 +5193,11 @@ impl PacketariumApp {
                 d.pretty = Some(d.docs.iter().map(|(_, j)| j.pretty()).collect());
             }
         }
+        // Highlight the Find text, or else what the message list is searched for.
+        let search_text = self.msg_search.trim();
+        let list_search = Pattern::new(search::Mode::Text, search_text, false).ok().filter(|_| !search_text.starts_with('.'));
+        let hl = find_highlight(&self.find)
+            .or_else(|| list_search.as_ref().map(|pattern| Highlight { pattern, stamp: text_stamp(&search_text) }));
         let (Some(cache), Some(detail)) = (self.msg_cache.as_ref(), self.msg_detail.as_ref()) else { return };
         let Some(m) = cache.list.messages.get(mi) else { return };
         let bytes = cache.list.bytes(m);
@@ -5067,11 +5288,11 @@ impl PacketariumApp {
                             }
                             if self.json_as_text {
                                 match detail.pretty.as_ref().and_then(|p| p.get(k)) {
-                                    Some(text) => mono(ui, text),
-                                    None => mono(ui, &doc.pretty()),
+                                    Some(text) => mono_marked(ui, text, hl),
+                                    None => mono_marked(ui, &doc.pretty(), hl),
                                 }
                             } else {
-                                json_tree(ui, egui::Id::unique(("msg_json", cache.sid, mi, k)), doc);
+                                json_tree(ui, egui::Id::unique(("msg_json", cache.sid, mi, k)), doc, hl);
                             }
                             ui.add_space(8.0);
                         }
@@ -5085,7 +5306,7 @@ impl PacketariumApp {
                             }
                         });
                     }
-                    _ => mono(ui, &detail.text),
+                    _ => mono_marked(ui, &detail.text, hl),
                 });
             }
         }
@@ -5248,16 +5469,32 @@ fn stream_health_row(
 }
 
 fn bar_row(ui: &mut egui::Ui, label: &str, frac: f32, value: &str, color: Color32) -> egui::Response {
+    bar_row_keep(ui, label, frac, value, color, 0.0)
+}
+
+/// [`bar_row`] keeping `keep_right` points at the right end free of the label
+/// (for a sparkline). A label that doesn't fit is cut with "…"; hovering shows all of it.
+fn bar_row_keep(ui: &mut egui::Ui, label: &str, frac: f32, value: &str, color: Color32, keep_right: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+    let value = ui.ctx().fonts_mut(|f| f.layout_no_wrap(value.to_string(), FontId::monospace(12.0), theme::WEAK));
+    let room = (rect.width() - 16.0 - (value.size().x + 16.0).max(keep_right)).max(20.0);
+    let mut job = LayoutJob::single_section(label.to_string(), TextFormat::simple(FontId::proportional(13.0), theme::TEXT));
+    job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let text = ui.ctx().fonts_mut(|f| f.layout_job(job));
+    let cut = text.elided;
     let p = ui.painter();
     if resp.hovered() {
         p.rect_filled(rect, CornerRadius::same(5), rgba(255, 255, 255, 12));
     }
     let bar = Rect::from_min_size(rect.min + vec2(0.0, 3.0), vec2((rect.width() * frac.clamp(0.0, 1.0)).max(2.0), rect.height() - 6.0));
     p.rect_filled(bar, CornerRadius::same(4), with_alpha(color, 70));
-    p.text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.0), theme::TEXT);
-    p.text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, value, FontId::monospace(12.0), theme::WEAK);
-    resp
+    p.galley(rect.left_center() + vec2(8.0, -text.size().y / 2.0), text, theme::TEXT);
+    p.galley(rect.right_center() - vec2(8.0 + value.size().x, value.size().y / 2.0), value, theme::WEAK);
+    if cut {
+        resp.on_hover_text(label)
+    } else {
+        resp
+    }
 }
 
 /// Column chart of bytes over time.
@@ -5348,16 +5585,39 @@ fn mark_visible(visible: &mut Vec<bool>, list: &mut Vec<usize>, sid: usize) {
 }
 
 fn mono(ui: &mut egui::Ui, s: &str) {
+    mono_marked(ui, s, None);
+}
+
+/// Like [`mono`], with the matches of a search highlighted.
+fn mono_marked(ui: &mut egui::Ui, s: &str, hl: Option<Highlight>) {
     if s.len() > BIG_TEXT {
         // Big text: draw only the visible lines (a text box would lay out all of it every frame).
-        text_lines(ui, s);
+        text_lines(ui, s, hl);
+        return;
+    }
+    if let Some(h) = hl {
+        text_marked(ui, s, h);
         return;
     }
     let mut text = s;
     ui.add(egui::TextEdit::multiline(&mut text).code_editor().desired_width(f32::INFINITY).desired_rows(1));
 }
 
-fn show_sections(ui: &mut egui::Ui, sections: &[Section], salt: &str, as_text: &mut bool) {
+/// What a view highlights: the Find (Ctrl+F) text while the Find bar is open.
+fn find_highlight(find: &Find) -> Option<Highlight<'_>> {
+    let pattern = find.pattern.as_ref().filter(|_| find.open)?;
+    Some(Highlight { pattern, stamp: text_stamp(&(&find.text, find.mode as u8, find.case_sensitive)) })
+}
+
+/// A number that changes when `v` does.
+fn text_stamp(v: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+fn show_sections(ui: &mut egui::Ui, sections: &[Section], salt: &str, as_text: &mut bool, hl: Option<Highlight>) {
     if sections.iter().any(|s| s.json.is_some()) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("JSON view").color(theme::WEAK));
@@ -5371,11 +5631,11 @@ fn show_sections(ui: &mut egui::Ui, sections: &[Section], salt: &str, as_text: &
             |ui| match (&s.json, *as_text) {
                 (Some(j), false) => {
                     if !s.head.is_empty() {
-                        mono(ui, &s.head);
+                        mono_marked(ui, &s.head, hl);
                     }
-                    json_tree(ui, egui::Id::unique((salt, "json", i)), j);
+                    json_tree(ui, egui::Id::unique((salt, "json", i)), j, hl);
                 }
-                _ => mono(ui, &s.body),
+                _ => mono_marked(ui, &s.body, hl),
             },
         );
     }
@@ -5573,6 +5833,26 @@ impl eframe::App for PacketariumApp {
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.024, 0.027, 0.07, 1.0]
+    }
+}
+
+/// The tab that suits a message best: JSON when it holds some (or a binary
+/// encoding that decodes to it), Text when it reads as text, else Strings.
+fn message_view(m: &frames::Message, bytes: &[u8]) -> MsgTab {
+    if !m.json.is_empty() || m.format.is_some() {
+        return MsgTab::Json;
+    }
+    let body = bytes.get(m.body_start()..).unwrap_or_default();
+    let head = &body[..body.len().min(4096)];
+    // A multi-byte character cut at the 4 KB mark still counts as text.
+    let text = match std::str::from_utf8(head) {
+        Ok(t) => Some(t),
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&head[..e.valid_up_to()]).ok(),
+        Err(_) => None,
+    };
+    match text {
+        Some(t) if !t.is_empty() && t.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')) => MsgTab::Text,
+        _ => MsgTab::Strings,
     }
 }
 

@@ -10,7 +10,40 @@ use std::sync::{Arc, Mutex};
 use eframe::egui::{self, pos2, text::LayoutJob, vec2, Color32, CornerRadius, FontId, Rect, Sense, Shape, Stroke, TextFormat};
 
 use crate::decode::json::Json;
+use crate::search::{self, Pattern};
 use crate::theme;
+
+/// Text to highlight in a view: the search pattern, and a number that changes
+/// whenever the search does (the view then brings the first match into view).
+#[derive(Clone, Copy)]
+pub struct Highlight<'a> {
+    pub pattern: &'a Pattern,
+    pub stamp: u64,
+}
+
+/// At most this many matches are highlighted on one line, and in one text.
+const MARKS_PER_LINE: usize = 64;
+const MARKS_PER_TEXT: usize = 10_000;
+
+/// `text` added to `job`, with (at most `limit` of) the matches of `hl` on a highlight.
+fn append_marked(job: &mut LayoutJob, text: &str, format: TextFormat, hl: Option<Highlight>, limit: usize) {
+    let mut at = 0;
+    if let Some(h) = hl {
+        for r in search::all(text.as_bytes(), h.pattern, limit) {
+            // A byte pattern can end inside a character: skip those.
+            if r.start < at || !text.is_char_boundary(r.start) || !text.is_char_boundary(r.end) {
+                continue;
+            }
+            job.append(&text[at..r.start], 0.0, format.clone());
+            let mut marked = format.clone();
+            marked.background = theme::WARN;
+            marked.color = theme::BG;
+            job.append(&text[r.clone()], 0.0, marked);
+            at = r.end;
+        }
+    }
+    job.append(&text[at..], 0.0, format);
+}
 
 /// Arrays longer than this are shown in groups of `GROUP` items.
 const GROUP: usize = 100;
@@ -57,6 +90,9 @@ struct Tree {
     open: Vec<bool>,
     visible: Vec<u32>,
     dirty: bool,
+    /// The `Highlight::stamp` whose matches were last opened up, and the node to scroll to then.
+    revealed: u64,
+    scroll_to: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -98,7 +134,8 @@ fn one_line(s: &str, max: usize) -> (String, bool) {
 
 impl Tree {
     fn new(v: &Json, fingerprint: u64) -> Self {
-        let mut t = Tree { fingerprint, nodes: Vec::new(), open: Vec::new(), visible: Vec::new(), dirty: true };
+        let mut t =
+            Tree { fingerprint, nodes: Vec::new(), open: Vec::new(), visible: Vec::new(), dirty: true, revealed: 0, scroll_to: None };
         t.add(v, None, 0, NONE, 0);
         t
     }
@@ -193,6 +230,35 @@ impl Tree {
             && self.nodes.iter().zip(&other.nodes).all(|(a, b)| a.depth == b.depth && a.kind == b.kind && a.key == b.key)
     }
 
+    /// Whether node `i` shows a match: in its key, or in its value (leaves).
+    fn matches(&self, i: usize, pattern: &Pattern) -> bool {
+        let n = &self.nodes[i];
+        n.key.as_deref().is_some_and(|k| pattern.find(k.as_bytes()).is_some())
+            || (n.kind == Kind::Leaf && pattern.find(n.text.as_bytes()).is_some())
+    }
+
+    /// Open every container (and group) around a match, and remember the first match to scroll to.
+    fn reveal(&mut self, pattern: &Pattern) {
+        self.scroll_to = None;
+        // Containers around the current node: (index, end of its subtree).
+        let mut around: Vec<(usize, usize)> = Vec::new();
+        for i in 0..self.nodes.len() {
+            while around.last().is_some_and(|&(_, end)| end <= i) {
+                around.pop();
+            }
+            if self.matches(i, pattern) {
+                for &(j, _) in &around {
+                    self.open[j] = true;
+                }
+                self.scroll_to.get_or_insert(i as u32);
+            }
+            if self.nodes[i].kind != Kind::Leaf {
+                around.push((i, self.nodes[i].end as usize));
+            }
+        }
+        self.dirty = true;
+    }
+
     fn refresh(&mut self) {
         self.visible.clear();
         let mut i = 0;
@@ -235,12 +301,12 @@ impl Tree {
         })
     }
 
-    fn row_job(&self, idx: usize, font: &FontId) -> LayoutJob {
+    fn row_job(&self, idx: usize, font: &FontId, hl: Option<Highlight>) -> LayoutJob {
         let n = &self.nodes[idx];
         let fmt = |c: Color32| TextFormat::simple(font.clone(), c);
         let mut job = LayoutJob::default();
         if let Some(k) = &n.key {
-            job.append(k, 0.0, fmt(theme::JSON_KEY));
+            append_marked(&mut job, k, fmt(theme::JSON_KEY), hl, MARKS_PER_LINE);
             job.append(": ", 0.0, fmt(theme::WEAK));
         }
         match n.kind {
@@ -252,15 +318,16 @@ impl Tree {
                 }
             }
             Kind::Group(first, last) => job.append(&format!("[{first} … {last}]"), 0.0, fmt(theme::WEAK)),
-            Kind::Leaf => job.append(&n.text, 0.0, fmt(n.color)),
+            Kind::Leaf => append_marked(&mut job, &n.text, fmt(n.color), hl, MARKS_PER_LINE),
         }
         job
     }
 }
 
 /// Collapsible JSON tree. Rows are only laid out when visible, so it works
-/// inside any scroll area, for documents of any size.
-pub fn json_tree(ui: &mut egui::Ui, id: egui::Id, v: &Json) {
+/// inside any scroll area, for documents of any size. With `hl`, matches are
+/// highlighted; a new search opens the nodes around them and scrolls to the first.
+pub fn json_tree(ui: &mut egui::Ui, id: egui::Id, v: &Json, hl: Option<Highlight>) {
     let fp = fingerprint(v);
     let cached = ui.data_mut(|d| d.get_temp::<Arc<Mutex<Tree>>>(id));
     let state = match cached.clone().filter(|t| t.lock().map(|t| t.fingerprint == fp).unwrap_or(false)) {
@@ -291,6 +358,10 @@ pub fn json_tree(ui: &mut egui::Ui, id: egui::Id, v: &Json) {
         }
     };
     let mut t = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(h) = hl.filter(|h| h.stamp != t.revealed) {
+        t.revealed = h.stamp;
+        t.reveal(h.pattern);
+    }
     if t.dirty {
         t.refresh();
     }
@@ -300,6 +371,12 @@ pub fn json_tree(ui: &mut egui::Ui, id: egui::Id, v: &Json) {
     let n = t.visible.len();
     let width = ui.available_width().max(240.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, row_h * n as f32), Sense::hover());
+    if let Some(target) = t.scroll_to.take() {
+        if let Some(vi) = t.visible.iter().position(|&x| x == target) {
+            let row = Rect::from_min_size(pos2(rect.left(), rect.top() + vi as f32 * row_h), vec2(width, row_h));
+            ui.scroll_to_rect(row, Some(egui::Align::Center));
+        }
+    }
     let clip = ui.clip_rect().intersect(rect);
     if !clip.is_positive() {
         return;
@@ -333,7 +410,7 @@ pub fn json_tree(ui: &mut egui::Ui, id: egui::Id, v: &Json) {
                 toggle = Some(ni);
             }
         }
-        let galley = ui.ctx().fonts_mut(|f| f.layout_job(t.row_job(ni as usize, &font)));
+        let galley = ui.ctx().fonts_mut(|f| f.layout_job(t.row_job(ni as usize, &font, hl)));
         painter.galley(pos2(x + 16.0, row.center().y - galley.size().y / 2.0), galley, theme::TEXT);
 
         if node.truncated {
@@ -447,9 +524,33 @@ fn split_lines(text: &str) -> (Vec<(u32, u32)>, usize) {
     (ranges, widest)
 }
 
+/// Read-only monospace text with the matches of `hl` highlighted (for text
+/// under [`BIG_TEXT`]); a new search scrolls to the first match.
+pub fn text_marked(ui: &mut egui::Ui, text: &str, hl: Highlight) {
+    let font = FontId::monospace(12.5);
+    let mut job = LayoutJob::default();
+    append_marked(&mut job, text, TextFormat::simple(font.clone(), theme::TEXT), Some(hl), MARKS_PER_TEXT);
+    let first = hl.pattern.find(text.as_bytes()).map(|r| r.start);
+    let frame =
+        egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(6));
+    frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        let resp = ui.add(egui::Label::new(job).selectable(true).extend());
+        let seen = resp.id.with("scrolled");
+        if let Some(at) = first.filter(|_| ui.data(|d| d.get_temp::<u64>(seen)) != Some(hl.stamp)) {
+            ui.data_mut(|d| d.insert_temp(seen, hl.stamp));
+            let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
+            let line = text.as_bytes()[..at].iter().filter(|&&b| b == b'\n').count();
+            let y = resp.rect.top() + line as f32 * row_h;
+            ui.scroll_to_rect(Rect::from_min_size(pos2(resp.rect.left(), y), vec2(1.0, row_h)), Some(egui::Align::Center));
+        }
+    });
+}
+
 /// Read-only monospace text that draws only the visible lines (for big text).
-/// Right-click copies everything.
-pub fn text_lines(ui: &mut egui::Ui, text: &str) {
+/// Right-click copies everything. With `hl`, matches are highlighted and a new
+/// search scrolls to the first.
+pub fn text_lines(ui: &mut egui::Ui, text: &str, hl: Option<Highlight>) {
     let id = ui.scope_id().with("big_text_lines");
     let fp = text_fingerprint(text);
     let cached = ui.data_mut(|d| d.get_temp::<Arc<Lines>>(id)).filter(|l| l.fingerprint == fp);
@@ -467,6 +568,17 @@ pub fn text_lines(ui: &mut egui::Ui, text: &str) {
     let n = lines.ranges.len();
     let width = ui.available_width().max(lines.widest as f32 * char_w + 16.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h * n as f32 + 8.0), Sense::click());
+    if let Some(h) = hl {
+        let seen = id.with("scrolled");
+        if ui.data(|d| d.get_temp::<u64>(seen)) != Some(h.stamp) {
+            ui.data_mut(|d| d.insert_temp(seen, h.stamp));
+            if let Some(r) = h.pattern.find(text.as_bytes()) {
+                let line = lines.ranges.partition_point(|&(_, b)| (b as usize) <= r.start);
+                let y = rect.top() + 4.0 + line as f32 * row_h;
+                ui.scroll_to_rect(Rect::from_min_size(pos2(rect.left(), y), vec2(1.0, row_h)), Some(egui::Align::Center));
+            }
+        }
+    }
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
     painter.rect_filled(rect, CornerRadius::same(6), ui.visuals().extreme_bg_color);
     let clip = ui.clip_rect().intersect(rect);
@@ -476,7 +588,9 @@ pub fn text_lines(ui: &mut egui::Ui, text: &str) {
         let last = (((clip.bottom() - top) / row_h).ceil().max(0.0) as usize).min(n);
         for i in first..last {
             let (a, b) = lines.ranges[i];
-            let galley = ui.ctx().fonts_mut(|f| f.layout_no_wrap(text[a as usize..b as usize].to_string(), font.clone(), theme::TEXT));
+            let mut job = LayoutJob::default();
+            append_marked(&mut job, &text[a as usize..b as usize], TextFormat::simple(font.clone(), theme::TEXT), hl, MARKS_PER_LINE);
+            let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
             painter.galley(pos2(rect.left() + 8.0, top + i as f32 * row_h), galley, theme::TEXT);
         }
     }
