@@ -255,12 +255,21 @@ pub fn paint_background(ctx: &egui::Context) {
 /// A small coloured "pill" label.
 pub fn chip(ui: &mut egui::Ui, text: impl Into<String>, color: Color32) -> egui::Response {
     let text = text.into();
-    let font = FontId::proportional(12.0);
-    let galley = ui.ctx().fonts_mut(|f| f.layout_no_wrap(text, font, color));
+    // One line, cut with "…" when wider than the space for it (a long URL, say), so a
+    // chip never pushes its panel wider than the window. Hovering shows all of it.
+    let max_width = (ui.max_rect().width() - 14.0).clamp(40.0, 560.0);
+    let mut job = egui::text::LayoutJob::single_section(text.clone(), egui::TextFormat::simple(FontId::proportional(12.0), color));
+    job.wrap = egui::text::TextWrapping { max_width, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+    let cut = galley.elided;
     let size = galley.size() + Vec2::new(14.0, 6.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let fill = with_alpha(color, if resp.hovered() { 60 } else { 32 });
     ui.painter().rect_filled(rect, CornerRadius::same(255), fill);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
-    resp
+    if cut {
+        resp.on_hover_text(text)
+    } else {
+        resp
+    }
 }
