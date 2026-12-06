@@ -18,7 +18,7 @@ exclude = ["/target", "/npcap-sdk"]
 
 [dependencies]
 # glow (OpenGL) renderer: works on more machines and keeps the binary smaller than wgpu.
-eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "persistence", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "persistence", "wayland", "x11"] }
 # serde: the packet table's column widths are remembered with the rest of the layout.
 egui_extras = { version = "0.37", features = ["serde"] }
 pcap = "2.2"
